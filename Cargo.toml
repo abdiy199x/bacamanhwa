@@ -1,0 +1,82 @@
+# Baca Manhua — Backend (Laravel Rust, beta)
+# ============================================================================
+# Cargo.toml — PINNED versions. Jangan floating (`"0.8"` tanpa `=` di bawah
+# ini sengaja dibiarkan minor-flexible HANYA untuk crate Axum/Tokio yang
+# sudah stabil; `laravel-rust` di-pin EXACT dan masih OPSIONAL — lihat
+# catatan di bawah).
+#
+# RISIKO BETA (wajib dibaca sebelum upgrade):
+# Laravel Rust beta 1 Des 2026 (0.x). Dokumen resmi memperingatkan:
+# "releases before 1.0 may include breaking changes to APIs and
+# configuration". Target stabil ~6-8 minggu feedback (awal 2027).
+# Karena itu skeleton ini dibangun Axum-first: semua handler memakai
+# Axum/Tokio/reqwest yang stabil dan terverifikasi, BUKAN macro/API
+# Laravel Rust yang belum sempat dikonfirmasi dari scaffold
+# `laravel new --rust` di mesin ini (cargo tidak tersedia di VM ini,
+# jadi `cargo build` / `cargo generate-lockfile` BELUM dijalankan —
+# TODO sebelum QA, lihat README.md).
+# `laravel-rust` dicantumkan sebagai dependensi opsional yang di-pin
+# exact (=0.1.0, versi yang dipakai repo benchmark Laravel) supaya
+# migrasi ke API framework-nya nanti tinggal mengaktifkan feature
+# `laravel`, bukan menebak versi. JANGAN jadikan dependensi wajib
+# sebelum API-nya dikonfirmasi dari scaffold resmi.
+# Cargo.lock WAJIB di-commit (lihat .gitignore) begitu berhasil dibuat.
+# ============================================================================
+
+[package]
+name = "baca-manhua"
+version = "0.1.0"
+edition = "2021"
+description = "Baca Manhua — backend reader manhwa/manhua/manga via MangaDex API (server-only)"
+license = "MIT"
+
+[[bin]]
+name = "baca-manhua"
+path = "src/main.rs"
+
+[features]
+default = []
+# Aktifkan HANYA setelah scaffold `laravel new --rust` dikonfirmasi dan
+# API laravel-rust 0.1.0 dicek terhadap kode di src/ (model #[model],
+# routing framework, dsb.). Default build TIDAK memakai crate ini.
+laravel = ["dep:laravel-rust"]
+
+[dependencies]
+# --- HTTP server (fondasi Laravel Rust juga memakai Axum + Tokio) ---
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.6", features = ["trace"] }
+
+# --- HTTP client ke MangaDex (server-only; browser TIDAK PERNAH memanggil
+# MangaDex langsung — tidak ada CORS di MangaDex) ---
+reqwest = { version = "0.12", features = ["json", "stream", "rustls-tls"] }
+futures-util = "0.3"
+
+# --- Serialisasi / util ---
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+thiserror = "2"
+
+# --- Logging / observability ---
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# --- Laravel Rust (beta 1 Des 2026) — PIN EXACT, OPSIONAL (lihat header) ---
+laravel-rust = { version = "=0.1.0", optional = true }
+
+# TODO (Nasa/QA + Aldi): setelah `cargo build` pertama berhasil di mesin
+# dev (Rust 1.99+), commit Cargo.lock dan catat hash-nya di README.
+# TODO (Dona/DB): tambah `sqlx` (Postgres) + `redis` saat model
+# #[model]/ORM Laravel Rust dikonfirmasi — sengaja BELUM ditambah agar
+# skeleton ini tidak mengarang API ORM yang belum terverifikasi.
+
+[profile.release]
+# Binary tunggal untuk deploy (Laravel Rust: single binary).
+opt-level = 3
+# lto/codegen-units sengaja TIDAK diaktifkan di skeleton: cold build
+# sudah ~3 menit menurut klaim vendor; ukur dulu sebelum mengorbankan
+# waktu build demi ukuran binary.
+debug = false

@@ -1,0 +1,367 @@
+/**
+ * Baca Manhua — theme.css
+ *
+ * Satu-satunya sumber token visual frontend.
+ * Semua komponen memakai var(--*) di bawah — TIDAK ada warna/ukuran
+ * hardcoded di komponen (kecuali yang dimandatkan spec, mis. min-h 148px).
+ *
+ * Standar yang diterapkan (lihat frontend/README.md):
+ * - WCAG 2.2 AA: kontras teks normal >= 4,5:1 (angka terverifikasi 2026-12-05,
+ *   dihitung ulang dari nilai hex dengan kalkulator luminance WCAG).
+ * - ISO 9241-125: hierarki visual — judul > badge; satu badge per kartu.
+ * - ISO 9241-151: stabilitas layout — tinggi cadangan cover 3:4.
+ * - Sistem spacing 8 px: jarak hanya kelipatan 8 (8/12/16/24/32).
+ *   Catatan: 12 px dipakai untuk gap kecil teks (kelipatan 4, diizinkan spec
+ *   sebagai jarak teks; jarak layout antar-kartu/section memakai 8/16/24/32).
+ */
+
+:root {
+  /* --- Warna --- */
+  --bg: #0d0d12;
+  --surface: #14141c;
+  --surface2: #1e1e28; /* latar skeleton + kartu error */
+  --border: #2a2a38;
+
+  --text: #f5f3f0; /* kontras di --bg: 17,5:1 (AA, terverifikasi) */
+  --dim: #8e8b96; /* kontras di --bg: 5,80:1; di --surface2: 4,94:1 (AA) */
+
+  /* Aksen — DIGELAPKAN dari #e8402f (putih di atasnya 4,03:1 = GAGAL AA)
+     menjadi #cf2a18. Putih di #cf2a18 = 5,25:1 (AA, terverifikasi 2026-12-05).
+     Dipakai untuk: badge asal, pill aktif, tombol primer, focus ring. */
+  --accent: #cf2a18;
+  --accent2: #ff6a4d; /* HANYA untuk focus outline & dekorasi di atas gelap;
+                         JANGAN dipakai sebagai latar teks putih. */
+  --accent-soft: rgba(207, 42, 24, 0.16);
+
+  --success: #3fb97a;
+  --warning: #e0a63c;
+
+  /* --- Tipografi --- */
+  --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --text-card-title: 13px; /* mobile; sm ke atas 14px (lihat .card-title) */
+  --text-meta: 12px;
+  --line-card-title: 1.3; /* 2 baris = 2,6em -> min-h cadangan judul */
+
+  /* --- Bentuk --- */
+  --radius-card: 12px; /* kartu cover */
+  --radius-pill: 999px; /* pill / chip */
+  --radius-control: 8px;
+
+  /* --- Grid katalog (spec §4.2) ---
+     2 kolom < 420px · 3 kolom >= 420px · 4 kolom sm (640px) · 6 kolom lg (1024px)
+     gap 16px (kelipatan 8), items-start agar kartu tinggi beda tidak meregang. */
+  --grid-gap: 16px;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  background: var(--bg);
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+img {
+  display: block;
+  max-width: 100%;
+}
+
+/* --- Fokus terlihat (WCAG 2.2 AA, spec §4.3) ---
+   WAJIB di semua elemen interaktif. Jangan pernah menonaktifkan
+   outline tanpa pengganti :focus-visible. */
+:focus-visible {
+  outline: 2px solid var(--accent2);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+/* --- Target sentuh >= 44px (spec §4.4; WCAG 2.2 AA mensyaratkan min 24px,
+     permintaan user 44px) --- */
+.touch-target {
+  min-height: 44px;
+  min-width: 44px;
+}
+
+/* --- Grid katalog: SATU definisi, dipakai Home, Koleksi, skeleton ---
+   Jangan tulis ulang grid-cols di view; pakai class ini. */
+.title-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--grid-gap);
+  align-items: start; /* items-start: kartu tidak meregang mengikuti tetangga */
+}
+@media (min-width: 420px) {
+  .title-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+@media (min-width: 640px) {
+  .title-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+@media (min-width: 1024px) {
+  .title-grid {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+}
+
+/* --- Kartu cover (spec §4.1) --- */
+.cover-card {
+  min-width: 0; /* PENTING: grid item default min-width:auto menabrak kolom */
+  width: 100%;
+  overflow: hidden;
+  text-align: left;
+  background: none;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+  color: inherit;
+  font: inherit;
+}
+
+.cover-box {
+  position: relative;
+  overflow: hidden;
+  border-radius: var(--radius-card);
+  background: var(--surface2); /* skeleton selalu di belakang gambar */
+  /* aspect-ratio inline di komponen sebagai cadangan ganda (style attr),
+     class ini hanya lapisan pertama. */
+  aspect-ratio: 3 / 4;
+  min-height: 148px; /* mobile: tinggi dijamin walau class Tailwind hilang */
+}
+
+.cover-box img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  position: absolute;
+  inset: 0;
+}
+
+.card-title {
+  font-size: var(--text-card-title);
+  line-height: var(--line-card-title);
+  font-weight: 600;
+  margin: 8px 0 0;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  min-height: 2.6em; /* cadangan tepat 2 baris -> tinggi baris grid stabil */
+  overflow-wrap: break-word; /* break-words: judul panjang tak memaksa lebar */
+}
+@media (min-width: 640px) {
+  .card-title {
+    font-size: 14px;
+  }
+}
+
+.card-meta {
+  font-size: var(--text-meta);
+  color: var(--dim);
+  margin: 4px 0 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis; /* truncate: satu baris */
+}
+
+/* Badge asal: TEPAT SATU per kartu, kanan-atas, >= 12px bold.
+   Latar --accent (putih di atasnya 5,25:1). */
+.origin-badge {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 2;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+  padding: 6px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  color: #fff;
+  white-space: nowrap;
+  pointer-events: none; /* badge tidak boleh merebut ketukan kartu */
+}
+
+/* State error gambar di dalam kotak cover (spec §4.1/§4.4):
+   judul max 2 baris + "Gambar gagal dimuat" + tombol "Muat ulang" 44px.
+   Judul bawah kartu DISEMBUNYIKAN selama error (satu judul per kartu). */
+.cover-error {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 12px;
+  text-align: center;
+  background: var(--surface2);
+}
+.cover-error-title {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.3;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.cover-error-msg {
+  font-size: 12px;
+  color: var(--dim);
+}
+.cover-retry {
+  min-height: 44px;
+  padding: 0 16px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+/* Skeleton kartu: 6 buah di mobile (sesuai grid 2 kolom), spec §4.2 */
+.skeleton-box {
+  aspect-ratio: 3 / 4;
+  min-height: 148px;
+  border-radius: var(--radius-card);
+  background: var(--surface2);
+  animation: skeleton-pulse 1.4s ease-in-out infinite;
+}
+@keyframes skeleton-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.55;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .skeleton-box {
+    animation: none;
+  }
+}
+
+/* Chip genre / pill nav: min-h 44px (spec §4.4) */
+.chip {
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  padding: 0 16px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+.chip[aria-pressed="true"],
+.chip--active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+/* Search: input + tombol 44px (spec §4.4) */
+.search-input {
+  min-height: 44px;
+  width: 100%;
+  padding: 0 16px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 16px; /* 16px mencegah zoom otomatis iOS saat fokus */
+}
+.search-button {
+  min-height: 44px;
+  min-width: 44px;
+  padding: 0 16px;
+  border-radius: var(--radius-control);
+  border: 0;
+  background: var(--accent);
+  color: #fff;
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+/* Hero prev/next 44x44; dot HANYA indikator (spec §4.4) */
+.hero-nav-btn {
+  width: 44px;
+  height: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  background: rgba(20, 20, 28, 0.8);
+  color: var(--text);
+  font-size: 18px;
+  cursor: pointer;
+}
+.hero-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--dim);
+}
+.hero-dot[aria-current="true"] {
+  background: var(--text);
+}
+
+/* Banner fallback bahasa chapter (QA-06) */
+.lang-banner {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  padding: 12px 16px;
+  border-radius: var(--radius-control);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+/* Utilitas layout — jarak kelipatan 8px */
+.page {
+  max-width: 1200px;
+  margin: 0 auto;
+  padding: 0 16px 32px;
+}
+.section {
+  margin-top: 32px;
+}
+.section-title {
+  font-size: 18px;
+  margin: 0 0 16px;
+}
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}

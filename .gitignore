@@ -1,31 +1,103 @@
-/vendor/
-node_modules/
-npm-debug.log
-yarn-error.log
+# ============================================================================
+# Baca Manhua — .gitignore (baseline keamanan, Awi / Security)
+# Aturan: secret TIDAK PERNAH masuk repo. Bila ragu, jangan commit —
+# tanya dulu, dan periksa `git status` + `git diff --stat` sebelum commit.
+# File contoh yang BOLEH di-commit: .env.example (tanpa nilai asli).
+# ============================================================================
 
-# Laravel 4 specific
-bootstrap/compiled.php
-app/storage/
-
-# Laravel 5 & Lumen specific
-public/storage
-public/hot
-
-# Laravel 5 & Lumen specific with changed public path
-public_html/storage
-public_html/hot
-
-storage/*.key
+# --- Secret & environment — PALING PENTING ---
 .env
-Homestead.yaml
-Homestead.json
-/.vagrant
-.phpunit.result.cache
-/.phpunit.cache
+.env.*
+!.env.example
+*.env
+*.env.local
+*.env.production
+*.env.staging
 
-/public/build
-/storage/pail
-.env.backup
-.env.production
-.phpactor.json
-auth.json
+# --- Kredensial, kunci, sertifikat, token ---
+*.pem
+*.key
+*.p12
+*.pfx
+*.cer
+*.crt
+*.jks
+*.keystore
+id_rsa*
+id_ed25519*
+*.secret
+*secret*
+*credentials*
+credentials*.json
+service-account*.json
+*.token
+*.jwt
+vault*.json
+.secrets/
+secrets/
+
+# --- Rust / Laravel Rust ---
+/target/
+**/target/
+*.rs.bk
+# CATATAN KEAMANAN: Cargo.lock TIDAK di-ignore — WAJIB di-commit.
+# Cargo.lock adalah pinning exact semua dependensi (lihat docs/SECURITY.md §5).
+# Jangan tambahkan Cargo.lock ke .gitignore ini.
+
+# --- Node / frontend (Inertia React/Vue/Svelte) ---
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+.pnpm-store/
+dist/
+build/
+.next/
+.nuxt/
+.vite/
+coverage/
+
+# --- Database & data lokal ---
+*.sqlite
+*.sqlite3
+*.db
+/database/*.sqlite
+storage/*.key
+*.dump
+*.sql.gz
+
+# --- Log & cache lokal ---
+*.log
+logs/
+*.tmp
+*.temp
+.cache/
+tmp/
+temp/
+
+# --- OS & editor ---
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
+*.swp
+*.swo
+*~
+
+# --- Artefak build & rilis ---
+*.exe
+*.dll
+*.so
+*.dylib
+manhua-reader
+manhua-reader-*
+*.tar.gz
+*.zip
+release/
+
+# --- Upload pengguna / gambar chapter (JANGAN re-host gambar MangaDex) ---
+uploads/
+public/uploads/
+storage/app/uploads/

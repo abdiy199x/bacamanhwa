@@ -1,0 +1,3 @@
+[toolchain]
+# Laravel Rust butuh Rust 1.99+. Pin toolchain supaya build di CI/dev sama.
+channel = "1.99"
