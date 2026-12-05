@@ -279,5 +279,10 @@ fn to_chapter_item(v: ChapterVariant, requested: &str) -> ChapterItem {
         banner,
         external_url: v.external_url,
         pages: if hosted { v.pages } else { 0 },
+        // Resolver sengaja tidak tahu MT (desain §1): `translationAvailable`
+        // + `translation` diisi controller dari state MT (lihat
+        // `enrich_chapter_translation` di controllers/catalog.rs).
+        translation_available: false,
+        translation: None,
     }
 }

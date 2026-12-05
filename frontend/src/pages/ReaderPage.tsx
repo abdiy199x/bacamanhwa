@@ -10,10 +10,17 @@
  * - Bila chapter hanya tersedia sebagai tautan eksternal, beri tahu user
  *   dan jangan lompat diam-diam ke situs luar.
  */
-import { useCallback, useEffect, useState } from "react";
-import { pageImageUrl } from "../lib/api";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { MachineTranslationBanner } from "../components/MachineTranslationBanner";
+import { PageTranslationOverlay } from "../components/PageTranslationOverlay";
+import {
+  getPageTranslationStatus,
+  pageImageUrl,
+  translateErrorMessage,
+  translatePage,
+} from "../lib/api";
 import { getImageQuality, saveProgress, setImageQuality } from "../lib/storage";
-import type { Chapter, ImageQuality, Title } from "../types/mangadex";
+import type { Chapter, ImageQuality, PageTranslation, Title } from "../types/mangadex";
 
 export function ReaderPage({
   title,
@@ -31,6 +38,64 @@ export function ReaderPage({
   const [totalPages, setTotalPages] = useState<number | null>(null);
   const [pageError, setPageError] = useState(false);
   const [retryKey, setRetryKey] = useState(0);
+
+  // --- Terjemahan mesin halaman (docs/API_CONTRACT.md §10) ---------------
+  // Tombol hanya tampil bila chapter BUKAN `id` asli dan bukan
+  // external-only (backend: 409 / 404). Overlay dipakai ulang saat
+  // pengguna kembali ke halaman yang sudah diterjemahkan (cache lokal).
+  const canTranslate = !chapter.externalOnly && chapter.language !== "id";
+  const pageIndex = page - 1; // 0-based, sama seperti /api/page
+  const [mt, setMt] = useState<PageTranslation | null>(null);
+  const [mtMode, setMtMode] = useState<"original" | "translated">("original");
+  const [mtLoading, setMtLoading] = useState(false);
+  const [mtError, setMtError] = useState<string | null>(null);
+  const [mtAvailable, setMtAvailable] = useState(false);
+  const mtCacheRef = useRef(new Map<string, PageTranslation>());
+
+  // Status "Terjemahan tersedia" untuk halaman ini (tanpa memanggil
+  // provider MT) + pulihkan overlay dari cache lokal saat pindah halaman.
+  useEffect(() => {
+    setMtError(null);
+    setMtAvailable(false);
+    const key = `${chapter.id}:${pageIndex}:${quality}`;
+    const cached = mtCacheRef.current.get(key);
+    if (cached) {
+      setMt(cached);
+    } else {
+      setMt(null);
+      setMtMode("original");
+    }
+    if (!canTranslate) return;
+    let cancelled = false;
+    getPageTranslationStatus(chapter.id, pageIndex, quality)
+      .then((s) => {
+        if (!cancelled) setMtAvailable(s.cached);
+      })
+      .catch(() => {
+        if (!cancelled) setMtAvailable(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [chapter.id, pageIndex, quality, canTranslate]);
+
+  const handleTranslatePage = useCallback(() => {
+    setMtLoading(true);
+    setMtError(null);
+    translatePage({
+      mangaId: title.id,
+      chapterId: chapter.id,
+      pageIndex,
+      quality,
+    })
+      .then((res) => {
+        mtCacheRef.current.set(`${chapter.id}:${pageIndex}:${quality}`, res);
+        setMt(res);
+        setMtMode("translated");
+      })
+      .catch((err: unknown) => setMtError(translateErrorMessage(err)))
+      .finally(() => setMtLoading(false));
+  }, [title.id, chapter.id, pageIndex, quality]);
 
   // Total halaman diketahui dari metadata chapter via proxy (endpoint ringan).
   // Bila endpoint belum tersedia, fallback: halaman bertambah sampai 404.
@@ -128,12 +193,73 @@ export function ReaderPage({
         </button>
       </div>
 
+      {/* Terjemahan mesin halaman — hanya bila chapter bukan `id` asli. */}
+      {canTranslate && (
+        <div
+          style={{
+            display: "flex",
+            gap: 8,
+            alignItems: "center",
+            flexWrap: "wrap",
+            marginTop: 16,
+          }}
+        >
+          {mt ? (
+            <div role="group" aria-label="Tampilan halaman" style={{ display: "flex", gap: 8 }}>
+              <button
+                type="button"
+                className="chip"
+                aria-pressed={mtMode === "original"}
+                onClick={() => setMtMode("original")}
+              >
+                Asli
+              </button>
+              <button
+                type="button"
+                className="chip"
+                aria-pressed={mtMode === "translated"}
+                onClick={() => setMtMode("translated")}
+              >
+                Terjemahan mesin
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              className="chip"
+              disabled={mtLoading}
+              onClick={handleTranslatePage}
+            >
+              {mtLoading ? "Menerjemahkan…" : "Terjemahkan halaman ini"}
+            </button>
+          )}
+          {mtAvailable && !mt && (
+            <span className="mt-badge">Terjemahan tersedia</span>
+          )}
+          {mt?.cached && mtMode === "translated" && (
+            <span className="mt-badge">Dari cache (tanpa kuota)</span>
+          )}
+        </div>
+      )}
+      {mtError && (
+        <div className="lang-banner" role="alert" style={{ marginTop: 16 }}>
+          <span aria-hidden="true">⚠</span>
+          <span>{mtError}</span>
+        </div>
+      )}
+      {mtMode === "translated" && mt && (
+        <div style={{ marginTop: 16 }}>
+          <MachineTranslationBanner provider={mt.provider} sourceLanguage={mt.sourceLanguage} />
+        </div>
+      )}
+
       <p aria-live="polite" style={{ fontSize: 13, color: "var(--dim)", textAlign: "center" }}>
         Ch. {chapter.number} · Halaman {page}
         {totalPages !== null ? ` dari ${totalPages}` : ""}
       </p>
 
       <div
+        className="page-frame"
         style={{
           background: "var(--surface2)",
           borderRadius: 12,
@@ -159,17 +285,25 @@ export function ReaderPage({
             </button>
           </div>
         ) : (
-          <img
-            key={`${chapter.id}-${page}-${quality}-${retryKey}`}
-            src={pageImageUrl(chapter.id, page, quality)}
-            alt={`${title.title} chapter ${chapter.number} halaman ${page}`}
-            loading="eager"
-            decoding="async"
-            style={{ width: "100%", borderRadius: 12 }}
-            onError={() => setPageError(true)}
-          />
+          <>
+            <img
+              key={`${chapter.id}-${page}-${quality}-${retryKey}`}
+              src={pageImageUrl(chapter.id, page, quality)}
+              alt={`${title.title} chapter ${chapter.number} halaman ${page}`}
+              loading="eager"
+              decoding="async"
+              style={{ width: "100%", borderRadius: 12 }}
+              onError={() => setPageError(true)}
+            />
+            <PageTranslationOverlay boxes={mt?.boxes ?? []} visible={mtMode === "translated"} />
+          </>
         )}
       </div>
+      {mtMode === "translated" && mt && mt.untranslatedBoxes > 0 && (
+        <p className="mt-note" role="status">
+          {mt.untranslatedBoxes} kotak teks belum diterjemahkan (mis. efek suara).
+        </p>
+      )}
 
       {/* Prefetch progresif: hanya halaman BERIKUT, bukan seluruh chapter. */}
       {canNext && !pageError && (

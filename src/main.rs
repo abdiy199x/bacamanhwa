@@ -51,6 +51,12 @@ async fn main() {
         .await
         .expect("gagal bind APP_HOST:APP_PORT — cek apakah port sudah dipakai");
 
+    // `into_make_service_with_connect_info`: handler butuh alamat koneksi
+    // TCP asli (ConnectInfo) untuk kuota translate — header
+    // X-Forwarded-For TIDAK dipercaya kecuali TRUSTED_PROXY=true
+    // (lihat src/controllers/translation.rs, temuan review Awi).
+    let app = app.into_make_service_with_connect_info::<SocketAddr>();
+
     // Graceful shutdown: Ctrl-C / SIGTERM selesaikan request yang jalan.
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())

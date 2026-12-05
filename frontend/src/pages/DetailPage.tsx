@@ -12,7 +12,8 @@ import { useEffect, useState } from "react";
 import { CoverImage } from "../components/CoverImage";
 import { LanguageFallbackBanner } from "../components/LanguageFallbackBanner";
 import { EmptyState } from "../components/SearchBar";
-import { getChapters, getTitle } from "../lib/api";
+import { SynopsisTranslation } from "../components/SynopsisTranslation";
+import { ApiError, getChapters, getPageTranslationStatus, getTitle } from "../lib/api";
 import {
   getChapterLanguage,
   getImageQuality,
@@ -46,10 +47,15 @@ export function DetailPage({
   const [lang, setLang] = useState(getChapterLanguage());
   const [quality, setQuality] = useState(getImageQuality());
   const { toggle, saved } = useBookmarks();
+  /** Chapter yang halaman pertamanya sudah ada di cache translate. */
+  const [mtAvailable, setMtAvailable] = useState<Record<string, boolean>>({});
+  /** true bila server menjawab 501 (MT mati) — hentikan pengecekan. */
+  const [mtDisabled, setMtDisabled] = useState(false);
 
   useEffect(() => {
     setLoading(true);
     setError(null);
+    setMtAvailable({});
     getTitle(titleId)
       .then((t) => {
         setTitle(t);
@@ -63,6 +69,48 @@ export function DetailPage({
       .catch(() => setError("Detail gagal dimuat. Periksa koneksi lalu coba lagi."))
       .finally(() => setLoading(false));
   }, [titleId, lang]);
+
+  // Badge "Terjemahan tersedia" per chapter (GET /api/translate/page/status,
+  // halaman pertama saja — tanpa memanggil provider MT). Dibatasi: hanya
+  // chapter non-`id` yang hosted, maks 50 chapter, 5 request paralel.
+  // Satu jawaban 501 (MT mati) menghentikan semua pengecekan.
+  useEffect(() => {
+    if (chapters.length === 0 || mtDisabled) return;
+    let cancelled = false;
+    const targets = chapters
+      .filter((c) => c.language !== "id" && !c.externalOnly)
+      .slice(0, 50);
+    if (targets.length === 0) return;
+    void (async () => {
+      for (let i = 0; i < targets.length; i += 5) {
+        if (cancelled) return;
+        const chunk = targets.slice(i, i + 5);
+        const results = await Promise.allSettled(
+          chunk.map((c) => getPageTranslationStatus(c.id, 0, quality)),
+        );
+        if (cancelled) return;
+        const next: Record<string, boolean> = {};
+        let disabled = false;
+        results.forEach((r, idx) => {
+          if (r.status === "fulfilled") {
+            if (r.value.cached) next[chunk[idx].id] = true;
+          } else if (r.reason instanceof ApiError && r.reason.status === 501) {
+            disabled = true;
+          }
+        });
+        if (disabled) {
+          setMtDisabled(true);
+          return;
+        }
+        if (Object.keys(next).length > 0) {
+          setMtAvailable((prev) => ({ ...prev, ...next }));
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [chapters, quality, mtDisabled]);
 
   if (loading) {
     return (
@@ -118,7 +166,7 @@ export function DetailPage({
               {title.rating !== null ? ` · ★ ${title.rating.toFixed(1)}` : ""}
             </p>
             {title.description && (
-              <p style={{ fontSize: 13, lineHeight: 1.6, margin: "0 0 16px" }}>{title.description}</p>
+              <SynopsisTranslation mangaId={title.id} originalText={title.description} />
             )}
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
               <button
@@ -235,6 +283,9 @@ export function DetailPage({
                   </span>
                   <span style={{ color: "var(--dim)", fontSize: 12, flexShrink: 0 }}>
                     {ch.externalOnly ? "Tautan luar" : ch.language.toUpperCase()}
+                    {mtAvailable[ch.id] ? (
+                      <span className="mt-badge"> · Terjemahan tersedia</span>
+                    ) : null}
                   </span>
                 </button>
               </li>

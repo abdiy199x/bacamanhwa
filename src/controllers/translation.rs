@@ -11,17 +11,21 @@
 //! - Kuota halaman dihitung HANYA saat provider benar-benar dipanggil
 //!   (cache HIT tidak mengurangi kuota).
 //! - Mode `image` belum didukung adapter tahap ini → 501.
-//! - IP klien untuk kuota diambil dari `X-Forwarded-For` / `X-Real-IP`
-//!   lalu di-hash (bukan IP mentah). Bila server tidak di belakang
-//!   proxy tepercaya, header itu bisa dipalsukan — TODO: pakai
-//!   `ConnectInfo` Axum (lihat catatan di `client_ip`).
+//! - IP klien untuk kuota diambil dari koneksi TCP langsung
+//!   (`ConnectInfo`), BUKAN dari header — kecuali server berjalan di
+//!   belakang reverse proxy tepercaya (`TRUSTED_PROXY=true`, lihat
+//!   config.rs). Header X-Forwarded-For/X-Real-IP bisa dipalsukan siapa
+//!   saja bila dipercaya begitu saja, dan pemalsuan itu mengakali kuota
+//!   translate (temuan review Awi, 2026-12-05 — dulu header dipercaya
+//!   tanpa syarat).
 //! - Byte halaman asli hanya di memori selama proses translate, lalu
 //!   dibuang — tidak pernah disimpan.
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 
 use axum::{
-    extract::{Query, State},
+    extract::{ConnectInfo, Query, State},
     http::HeaderMap,
     Json,
 };
@@ -32,7 +36,7 @@ use crate::errors::{ApiError, ApiResult};
 use crate::services::chapter_resolver::ChapterVariant;
 use crate::services::page_translator::TranslatedPage;
 use crate::services::translation::{
-    page_cache_key, page_status_key, sha256_bytes_hex, MT_NOTE, TranslationService,
+    normalize_text, page_cache_key, page_status_key, sha256_bytes_hex, MT_NOTE,
 };
 use crate::state::AppState;
 
@@ -52,34 +56,52 @@ fn is_uuid_like(value: &str) -> bool {
             })
 }
 
-/// IP klien untuk kuota. Urutan: X-Forwarded-For (elemen pertama) ->
-/// X-Real-IP -> "unknown".
-/// TODO (Awi/deploy): bila server langsung menghadap internet tanpa
-/// proxy tepercaya, header ini bisa dipalsukan untuk mengakali kuota.
-/// Saat itu ganti ke `ConnectInfo<SocketAddr>` Axum (perlu
-/// `into_make_service_with_connect_info` di main.rs).
-fn client_ip(headers: &HeaderMap) -> String {
-    if let Some(forwarded) = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-    {
-        if let Some(first) = forwarded.split(',').next() {
-            let ip = first.trim();
-            if !ip.is_empty() {
-                return ip.to_string();
+/// IP klien untuk kuota.
+///
+/// Aturan (temuan review Awi, 2026-12-05): header X-Forwarded-For /
+/// X-Real-IP HANYA dipercaya bila `TRUSTED_PROXY=true`, yaitu bila
+/// server berjalan di belakang reverse proxy tepercaya yang menghapus
+/// dan menulis ulang header itu. Bila false (default — server langsung
+/// menghadap internet), IP diambil dari alamat koneksi TCP
+/// (`ConnectInfo`) dan header diabaikan sepenuhnya, supaya penyerang
+/// tidak bisa memalsukan IP untuk mengakali kuota translate dan
+/// menghabiskan anggaran DeepL.
+fn client_ip(
+    headers: &HeaderMap,
+    trusted_proxy: bool,
+    peer_addr: Option<SocketAddr>,
+) -> String {
+    if trusted_proxy {
+        if let Some(forwarded) = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+        {
+            if let Some(first) = forwarded.split(',').next() {
+                let ip = first.trim();
+                if !ip.is_empty() {
+                    return ip.to_string();
+                }
+            }
+        }
+        if let Some(real_ip) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
+            if !real_ip.trim().is_empty() {
+                return real_ip.trim().to_string();
             }
         }
     }
-    if let Some(real_ip) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
-        if !real_ip.trim().is_empty() {
-            return real_ip.trim().to_string();
-        }
+    match peer_addr {
+        Some(addr) => addr.ip().to_string(),
+        None => "unknown".to_string(),
     }
-    "unknown".to_string()
 }
 
-fn quota_subject(headers: &HeaderMap) -> String {
-    TranslationService::subject_key_for_ip(&client_ip(headers))
+fn quota_subject(
+    state: &AppState,
+    headers: &HeaderMap,
+    peer_addr: Option<SocketAddr>,
+) -> String {
+    let ip = client_ip(headers, state.config.trusted_proxy, peer_addr);
+    state.translation.subject_key_for_ip(&ip)
 }
 
 fn validate_quality(quality: &Option<String>) -> ApiResult<String> {
@@ -166,6 +188,8 @@ fn pick_source_text(
 /// dengan alur katalog/detail yang memakai teks asli + flag gagal).
 pub async fn translate_metadata(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(req): Json<TranslateMetadataRequest>,
 ) -> ApiResult<Json<TranslateMetadataResponse>> {
     if !is_uuid_like(&req.manga_id) {
@@ -213,6 +237,10 @@ pub async fn translate_metadata(
         title: None,
         description: None,
     };
+    // Fase 1 — rencanakan: field mana yang butuh MT (sumber bukan `id`).
+    // Field berbahasa `id` langsung jadi passthrough (bukan hasil MT,
+    // tidak memakan kuota/anggaran).
+    let mut to_translate: Vec<(&String, String, String)> = Vec::new();
     for field in &req.fields {
         let map = if field == "title" {
             &attrs.title
@@ -237,6 +265,29 @@ pub async fn translate_metadata(
             }
             continue;
         }
+        to_translate.push((field, source_lang, text));
+    }
+
+    // Fase 2 — kuota metadata PER PEMINTA (temuan review Awi, 2026-12-05).
+    // Tanpa ini, satu IP anonim bisa menghabiskan seluruh anggaran harian
+    // DeepL lewat endpoint ini (biaya + denial untuk semua orang).
+    // Dihitung dari teks yang akan dikirim — perkiraan konservatif:
+    // cache HIT ikut dihitung (lebih ketat, bukan lebih longgar).
+    let subject = quota_subject(&state, &headers, Some(peer));
+    let chars_to_translate: u64 = to_translate
+        .iter()
+        .map(|(_, _, text)| normalize_text(text).chars().count() as u64)
+        .sum();
+    state
+        .translation
+        .check_metadata_quota(&subject, chars_to_translate)
+        .await?;
+
+    // Fase 3 — terjemahkan. Gagal total di satu field = 502 (kontrak
+    // endpoint eksplisit); pemakaian per peminta baru dicatat bila
+    // seluruh field berhasil — anggaran global sudah dicatat di dalam
+    // service untuk teks yang berhasil.
+    for (field, source_lang, text) in to_translate {
         let translated = state
             .translation
             .translate_text(&text, &source_lang, &req.target_lang)
@@ -257,6 +308,10 @@ pub async fn translate_metadata(
             out.description = Some(entry);
         }
     }
+    state
+        .translation
+        .record_metadata_chars(&subject, chars_to_translate)
+        .await;
 
     Ok(Json(TranslateMetadataResponse {
         manga_id: req.manga_id,
@@ -298,11 +353,14 @@ pub struct TranslatePageResponse {
 }
 
 /// POST /api/translate/page — terjemahkan SATU halaman (on-demand).
-/// Alur: validasi -> resolve chapter -> ambil byte halaman (jalur
-/// at-home yang sama dengan /api/page) -> cache -> kuota -> adapter.
+/// Alur: validasi -> resolve chapter -> at-home (info server) -> cek
+/// cache (kunci hash chapter) -> kuota -> ambil byte halaman -> adapter.
+/// Cache HIT tidak mengambil byte halaman, tidak mengurangi kuota, dan
+/// tidak memanggil provider.
 pub async fn translate_page(
     State(state): State<AppState>,
     headers: HeaderMap,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(req): Json<TranslatePageRequest>,
 ) -> ApiResult<Json<TranslatePageResponse>> {
     if !is_uuid_like(&req.manga_id) || !is_uuid_like(&req.chapter_id) {
@@ -357,8 +415,9 @@ pub async fn translate_page(
     }
     let source_lang = variant.language.clone();
 
-    // Ambil byte halaman lewat jalur at-home yang SAMA dengan /api/page
-    // (cache 10 mnt, bucket at-home). Byte hanya di memori.
+    // At-home dulu (jalur yang SAMA dengan /api/page, cache 10 mnt,
+    // bucket at-home) — hanya untuk info server + daftar filename,
+    // BELUM mengambil byte halaman.
     let saver = quality == "saver";
     let server = get_at_home_cached(&state, &req.chapter_id).await?;
     let filenames = server.chapter.filenames(saver);
@@ -368,29 +427,13 @@ pub async fn translate_page(
             req.page_index
         ))
     })?;
-    let url = page_cdn_url(&server, filename, saver);
-    let upstream = state.mangadex.get_image_bytes_stream(&url).await?;
-    if let Some(len) = upstream.headers().get(axum::http::header::CONTENT_LENGTH) {
-        if let Ok(len) = len.to_str().unwrap_or("0").parse::<usize>() {
-            if len > MAX_PAGE_BYTES {
-                return Err(ApiError::Validation(
-                    "halaman terlalu besar untuk diterjemahkan".into(),
-                ));
-            }
-        }
-    }
-    let bytes = upstream.bytes().await.map_err(|err| {
-        tracing::warn!("gagal membaca byte halaman {url}: {err}");
-        ApiError::UpstreamUnavailable
-    })?;
-    if bytes.len() > MAX_PAGE_BYTES {
-        return Err(ApiError::Validation(
-            "halaman terlalu besar untuk diterjemahkan".into(),
-        ));
-    }
-    let image_hash = sha256_bytes_hex(&bytes);
 
-    // Cache (kunci penuh memakai image_hash). HIT = tanpa kuota.
+    // Cache DULU (desain §3.2 — perbaikan penyimpangan #3): kunci memakai
+    // hash konten chapter dari at-home (`server.chapter.hash`), yang
+    // tersedia tanpa mengambil byte halaman. Jadi cache HIT tidak
+    // mengambil byte, tidak mengurangi kuota, dan tidak memanggil
+    // provider. Hash chapter berubah bila isi chapter berubah, jadi
+    // kunci tetap invalida bila konten berubah.
     let primary_name = state.page_translator.name();
     let cache_key = page_cache_key(
         primary_name,
@@ -400,7 +443,7 @@ pub async fn translate_page(
         &source_lang,
         &req.target_lang,
         &mode,
-        &image_hash,
+        &server.chapter.hash,
     );
     let status_key = page_status_key(
         primary_name,
@@ -432,13 +475,46 @@ pub async fn translate_page(
         tracing::warn!("cache overlay halaman korup, diterjemahkan ulang");
     }
 
-    // Kuota — dicek SETELAH cache (HIT tidak mengurangi kuota).
+    // Kuota — dicek SETELAH cache (HIT tidak mengurangi kuota) dan
+    // SEBELUM ambil byte (MISS yang kehabisan kuota tidak membuang egress).
     // Auth masih 501: semua peminta dihitung anonim per IP (hash).
-    let subject = quota_subject(&headers);
+    let subject = quota_subject(&state, &headers, Some(peer));
     state
         .translation
         .check_page_quota(&subject, state.config.mt_translate_pages_per_day_anon)
         .await?;
+
+    // MISS: ambil SATU byte halaman (stream ke memori, bukan disk).
+    let url = page_cdn_url(&server, filename, saver);
+    let upstream = state.mangadex.get_image_bytes_stream(&url).await?;
+    if let Some(len) = upstream.headers().get(axum::http::header::CONTENT_LENGTH) {
+        if let Ok(len) = len.to_str().unwrap_or("0").parse::<usize>() {
+            if len > MAX_PAGE_BYTES {
+                return Err(ApiError::Validation(
+                    "halaman terlalu besar untuk diterjemahkan".into(),
+                ));
+            }
+        }
+    }
+    let bytes = upstream.bytes().await.map_err(|err| {
+        tracing::warn!("gagal membaca byte halaman {url}: {err}");
+        ApiError::UpstreamUnavailable
+    })?;
+    if bytes.len() > MAX_PAGE_BYTES {
+        return Err(ApiError::Validation(
+            "halaman terlalu besar untuk diterjemahkan".into(),
+        ));
+    }
+    // Hash byte hanya untuk jejak audit (kunci cache kini memakai hash
+    // chapter, bukan hash byte — lihat atas).
+    tracing::debug!(
+        "translate halaman {}/{} ({}): {} byte, sha256 {}",
+        req.chapter_id,
+        req.page_index,
+        quality,
+        bytes.len(),
+        sha256_bytes_hex(&bytes)
+    );
 
     // Adapter utama, lalu cadangan bila utama tidak tersedia/gagal.
     let translated = match state

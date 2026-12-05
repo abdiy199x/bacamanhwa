@@ -43,38 +43,63 @@ fn people_names(manga: &MangaDexManga, rel_type: &str) -> Vec<String> {
         .collect()
 }
 
+/// Judul + bahasa sumbernya, urutan preferensi sama dengan `pick_title`.
+/// `pick_title` saja kehilangan bahasa — wiring translate (§2.6 desain)
+/// butuh bahasa sumber untuk memanggil MT dan mengisi flag.
+/// Bahasa "" berarti judul fallback "Tanpa judul" (jangan diterjemahkan).
+pub fn title_with_lang(
+    titles: &std::collections::HashMap<String, String>,
+    alt_titles: &[std::collections::HashMap<String, String>],
+    preferred: &[&str],
+) -> (String, String) {
+    for lang in preferred {
+        if let Some(t) = titles.get(*lang) {
+            return (t.clone(), (*lang).to_string());
+        }
+    }
+    if let Some((lang, t)) = titles.iter().next() {
+        return (t.clone(), lang.clone());
+    }
+    for alt in alt_titles {
+        for lang in preferred {
+            if let Some(t) = alt.get(*lang) {
+                return (t.clone(), (*lang).to_string());
+            }
+        }
+    }
+    ("Tanpa judul".to_string(), String::new())
+}
+
 fn pick_title(
     titles: &std::collections::HashMap<String, String>,
     alt_titles: &[std::collections::HashMap<String, String>],
     preferred: &[&str],
 ) -> String {
-    for lang in preferred {
-        if let Some(t) = titles.get(*lang) {
-            return t.clone();
-        }
-    }
-    if let Some((_, t)) = titles.iter().next() {
-        return t.clone();
-    }
-    for alt in alt_titles {
-        for lang in preferred {
-            if let Some(t) = alt.get(*lang) {
-                return t.clone();
-            }
-        }
-    }
-    "Tanpa judul".to_string()
+    title_with_lang(titles, alt_titles, preferred).0
+}
+
+/// Sinopsis + bahasa sumbernya, urutan sama dengan `pick_description`
+/// (id → en → bahasa apa pun). None bila tidak ada sinopsis / kosong.
+pub fn description_with_lang(
+    descriptions: &std::collections::HashMap<String, String>,
+) -> Option<(String, String)> {
+    descriptions
+        .get("id")
+        .map(|t| ("id".to_string(), t.clone()))
+        .or_else(|| descriptions.get("en").map(|t| ("en".to_string(), t.clone())))
+        .or_else(|| {
+            descriptions
+                .iter()
+                .next()
+                .map(|(lang, t)| (lang.clone(), t.clone()))
+        })
+        .filter(|(_, s)| !s.trim().is_empty())
 }
 
 fn pick_description(
     descriptions: &std::collections::HashMap<String, String>,
 ) -> Option<String> {
-    descriptions
-        .get("id")
-        .or_else(|| descriptions.get("en"))
-        .or_else(|| descriptions.values().next())
-        .cloned()
-        .filter(|s| !s.trim().is_empty())
+    description_with_lang(descriptions).map(|(_, text)| text)
 }
 
 fn genres(manga: &MangaDexManga) -> Vec<String> {
@@ -127,6 +152,10 @@ pub fn to_title_detail(manga: &MangaDexManga) -> Option<TitleDetail> {
         year: attrs.year,
         // Kredit wajib (Acceptable Use): tautan kembali ke MangaDex.
         mangadex_url: format!("https://mangadex.org/title/{}", manga.id),
+        // Diisi controller detail (auto-wiring translate §2.6):
+        // `title_translated` + `translation` default = teks asli.
+        title_translated: None,
+        translation: crate::models::manga::DetailTranslationInfo::default(),
     })
 }
 

@@ -71,6 +71,15 @@ grep -r -i -E "CHANGE_ME|password\s*=\s*['\"][^'\"]|api[_-]?key\s*=\s*['\"][^'\"
   email), dan ID MangaDex. Redact query string yang mengandung token.
 - `APP_DEBUG=false` di production — stack trace / pesan error detail
   tidak boleh bocor ke pengguna.
+- **Khusus translate (MT):** jangan pernah log URL yang mengandung API
+  key, body request ke provider MT (berisi `auth_key` DeepL), byte
+  halaman komik, atau teks sumber/hasil terjemahan. API key Google
+  dikirim lewat header `x-goog-api-key`, BUKAN query string `?key=...`
+  — Display error reqwest menyertakan URL lengkap, sehingga key di
+  query string bocor ke log saat request gagal (temuan review Awi,
+  2026-12-05 — sudah diperbaiki; jangan kembalikan ke query string).
+  Log MT hanya: provider, bahasa sumber/target, jumlah karakter,
+  status, dan durasi — tanpa isi teks.
 
 ---
 
@@ -390,6 +399,33 @@ tetap menyimpan secret itu.
 - Jangan menyembunyikan kebocoran dari owner.
 - Jangan memakai secret yang sama di environment lain ("kan cuma dev").
 
+### 7.3 Prosedur insiden — API key MT bocor (DeepL / Google / Gemini / OCR)
+
+Key MT (DeepL berbayar, Google, Gemini, OCR sidecar) adalah **uang +
+akses pihak ketiga**: siapa pun yang memegangnya bisa menerjemahkan
+atas tagihan kita dan — untuk free tier — mengirim konten atas nama
+kita. Tangani seperti kebocoran secret lain (§7.1), ditambah langkah
+khusus MT di bawah. Tenggat: mulai dalam 1 jam sejak kebocoran
+diketahui; kunci dicabut maksimal 24 jam.
+
+| Langkah | Tindakan |
+|---|---|
+| 1. Matikan dulu | Set `MT_ENABLED=false` di production + restart. Ini menghentikan semua pemakaian key dalam hitungan menit, sebelum rotasi selesai. Endpoint translate kembali 501 — itu disengaja. |
+| 2. Cabut di provider | DeepL: buka DeepL account → API Keys → hapus key yang bocor (jangan hanya disable bila provider menyediakan revoke). Google: Google Cloud Console → Credentials → hapus API key, lalu periksa "API key restrictions" key penggantinya. Gemini: Google AI Studio → hapus key. OCR sidecar: cabut/rotasi key sidecar di servernya. **Jangan** membuat key baru sebelum key lama dicabut. |
+| 3. Rotasi | Buat key baru (DeepL berbayar — jangan buat key Free sebagai pengganti; lihat §12.1), simpan HANYA di Vault/env server, isi ke environment, restart, lalu set `MT_ENABLED=true` kembali hanya setelah langkah 4–5 selesai. |
+| 4. Periksa penyalahgunaan | Cek dashboard pemakaian provider sejak tanggal key pertama kali bocor: lonjakan karakter/halaman, bahasa/target aneh, jam akses di luar jam normal. Bandingkan dengan `translation_usage_daily` + log server (provider, jumlah karakter, status — tanpa isi teks). Bila ada pemakaian mencurigakan, catat jumlahnya untuk klaim/tagihan dan laporkan ke owner. Bila key Free DeepL yang bocor, anggap teks yang diterjemahkan selama periode itu sudah diserahkan ke DeepL (ketentuan free tier). |
+| 5. Bersihkan jejak key | Cari key di semua tempat: repo + histori git (bila pernah masuk git → rewrite histori seperti §7.1 langkah 3), log server (hapus/rotasi file log yang mengandung key — ingat: key Google DULU dikirim via query string, jadi log lama bisa mengandung `?key=...`; cari pola itu), screenshot/chat/issue, dan `.env` di laptop. |
+| 6. Periksa data yang ikut terkirim | Bila key Gemini yang bocor: halaman komik yang dikirim lewat key itu selama periode bocor sudah berada di tangan pihak ketiga + Google — tidak bisa ditarik kembali; catat judul/chapter yang terdampak dari log (ID saja, bukan isi). Bila key DeepL berbayar yang bocor: teks metadata yang dikirim selama periode itu tercatat di DeepL — tidak bisa ditarik; catat judul yang terdampak. |
+| 7. Laporkan | Beri tahu owner + tim: key apa, sejak kapan bocor, pemakaian mencurigakan (jumlah), apa yang sudah dicabut/dirotasi, dan apa yang masih diperiksa. Jangan menyembunyikan kebocoran dari owner. |
+| 8. Perbaiki penyebab | Tambahkan pola key itu ke secret-scan CI (gitleaks/trufflehog), pastikan `.env.example` tetap placeholder, dan catat tanggal rotasi di runbook internal (bukan repo publik). Bila kebocoran berasal dari log (key di URL), verifikasi ulang bahwa semua key MT dikirim lewat header, bukan query string. |
+
+**Yang TIDAK boleh dilakukan saat insiden key MT:**
+
+- Jangan hanya mengganti key di `.env` tanpa mencabut key lama di provider — key lama tetap bisa dipakai.
+- Jangan menyalakan kembali `MT_ENABLED=true` sebelum key baru terpasang dan langkah 4 selesai.
+- Jangan mengganti key berbayar DeepL dengan key Free "sementara" — itu melanggar §12.1 dan menyerahkan teks ke training.
+- Jangan menghapus log sebagai "pembersihan" sebelum langkah 4 selesai — log adalah bukti pemakaian.
+
 ---
 
 ## 8. Threat model — ringkasan
@@ -408,6 +444,10 @@ tetap menyimpan secret itu.
 | T-10 | **Brute force login / credential stuffing** | Akun diambil alih | §2.1 + §6.2: rate limit login, pesan error generik, hash bcrypt |
 | T-11 | **Kebocoran lewat log / error** — stack trace, secret di log | Secret / struktur internal bocor | §1.3: `APP_DEBUG=false`, redact log, tanpa secret di pesan error |
 | T-12 | **Re-hosting / scraping** — gambar disimpan / situs lain di-scrape | Pelanggaran Acceptable Use; beban server; risiko hukum | §3.4: tanpa re-host, tanpa scraping, tanpa iframe penerbit |
+| T-13 | **Kunci MT bocor via log / URL** — API key di query string ikut tercetak di log error | Tagihan MT dipakai orang lain; konten dikirim atas nama kita | §1.3 + §12.1: key hanya lewat header; prosedur bocor §7.3 |
+| T-14 | **Abuse kuota / anggaran MT** — satu IP menghabiskan anggaran harian DeepL | Biaya membengkak; denial untuk semua pengguna | §12.5: kuota per peminta (halaman + metadata), anggaran harian global, IP dari koneksi TCP |
+| T-15 | **Free tier training-data** — teks/halaman dikirim ke DeepL Free / Gemini free tanpa sadar | Konten (termasuk karya berhak cipta) dipakai vendor untuk training | §12.1: DeepL Free dilarang di production (fail closed); Gemini wajib opt-in eksplisit |
+| T-16 | **Takedown tidak diterapkan ke hasil translate** — chapter dihapus tapi terjemahannya tetap tayang | Pelanggaran takedown; risiko hukum | §12.3: hasil translate ikut dihapus 24–48 jam bersama chapter sumber |
 
 ---
 
@@ -421,6 +461,7 @@ tetap menyimpan secret itu.
 - [ ] Tidak ada `dangerouslySetInnerHTML` / `v-html` untuk konten MangaDex; tidak ada URL fetch di luar allowlist §3.3.
 - [ ] Ownership bookmark/history diuji (user A tidak bisa akses data user B).
 - [ ] `cargo audit` bersih atau temuan sudah ditindaklanjuti.
+- [ ] **Translate (bila PR menyentuh MT):** tidak ada API key di query string / log / respons; `MT_DEEPL_API_URL` bukan Free API; label MT (`MT_NOTE`) tampil di setiap hasil translate; kuota per peminta + anggaran harian masih ada; `MT_IP_HASH_PEPPER` tidak kosong di production.
 
 ### 9.2 Pre-production (sekali, sebelum DNS/hosting dialihkan)
 
@@ -431,6 +472,7 @@ tetap menyimpan secret itu.
 - [ ] Rate limit MangaDex (4 req/dtk, 35 at-home/mnt) + backoff + circuit breaker diuji; load test 1 user (katalog → detail → 1 chapter) dihitung panggilan upstream-nya.
 - [ ] Atribusi MangaDex + scanlation group tampil di tiap halaman baca; halaman takedown/status sudah ada.
 - [ ] Saluran pengaduan takedown tercantum di situs dengan kontak yang sebenarnya; proses 24–48 jam sudah bisa dijalankan (§4.3).
+- [ ] **Translate:** `MT_ENABLED` hanya true bila key provider utama sudah di Vault (bukan placeholder); `MT_DEEPL_API_URL` endpoint berbayar; `MT_GEMINI_FREE_TIER_OK` hanya true bila owner menyetujui; `MT_IP_HASH_PEPPER` terisi; `TRUSTED_PROXY` hanya true bila benar-benar di belakang proxy tepercaya; label MT + atribusi tampil di hasil translate; takedown ikut menghapus cache translate (§12.3).
 - [ ] Backup DB + prosedur restore diuji; secret rotasi terakhir dicatat di runbook internal.
 - [ ] **Nasa PASS (QA di HP nyata, 4G)** — tanpa ini, jangan commit ke GitHub dan jangan alihkan production.
 
@@ -462,9 +504,153 @@ tetap menyimpan secret itu.
       — tambahkan sebelum commit pertama ke GitHub.
 - [ ] Belum ada runbook internal (non-publik) berisi tanggal rotasi
       secret, backup/restore, dan kontak darurat.
+- [ ] Translate: cache + penghitung kuota/anggaran masih in-memory
+      (bukan Postgres) — hubungkan migrasi 000009 via sqlx (Dona/Aldi)
+      sebelum mengklaim kuota persisten; `cargo build` pertama untuk
+      kode translate belum pernah jalan (tidak ada toolchain di VM);
+      wiring otomatis translate ke detail/katalog + frontend tombol
+      translate (Itam) belum dibuat.
 
 ---
 
 *Dokumen ini milik tim Baca Manhua — Awi (Security). Perubahan pada
 aturan di atas harus disetujui Security dan dicatat di PR, bukan
 diubah diam-diam di kode.*
+
+---
+
+## 12. Translate otomatis (MT) — aturan keamanan
+
+> **Status:** Ditambahkan Awi (Security), 2026-12-05, setelah review
+> implementasi Aldi (`src/services/translation.rs`,
+> `src/services/page_translator.rs`, `src/controllers/translation.rs`).
+> Provider (keputusan user: paling bagus, bukan paling murah):
+> metadata DeepL (utama, berbayar) + Google (cadangan); halaman
+> TranslateGemma 4B self-hosted via Ollama (utama) + Gemini free tier
+> (cadangan/pilot). Aturan di bawah ini mengikat seperti bagian lain
+> dokumen ini — pelanggaran diperlakukan sebagai insiden (§7).
+
+### 12.1 API key MT — penyimpanan & larangan free tier
+
+| Aturan | Detail |
+|---|---|
+| Penyimpanan | API key MT (DeepL, Google, Gemini, OCR sidecar) HANYA di env / Secure Vault. Tidak pernah di repo, frontend, log, screenshot, chat, atau issue. `.env.example` hanya placeholder `CHANGE_ME_…`. |
+| DeepL Free DILARANG di production | Endpoint Free (`api-free.deepl.com`) dilarang keras di production: teks layanan gratis boleh dipakai DeepL untuk training + disimpan permanen. Default `MT_DEEPL_API_URL` adalah endpoint berbayar (`api.deepl.com`); startup production MENOLAK config yang masih mengarah ke Free API (`Config::validate`). Jangan pernah "sementara" memakai key Free di production. |
+| Gemini free tier WAJIB opt-in | Halaman komik yang dikirim ke Gemini free tier boleh dipakai Google untuk training (+ dibaca reviewer manusia). Karena itu jalur Gemini HANYA boleh aktif di production bila owner menyetujui eksplisit via `MT_GEMINI_FREE_TIER_OK=true`; tanpa itu startup production menolak. Jangan kirim halaman berlisensi sensitif lewat free tier tanpa persetujuan itu. |
+| Pengiriman key | Key dikirim HANYA lewat header (`x-goog-api-key` untuk Google/Gemini, `Authorization: Bearer` untuk OCR sidecar, field form `auth_key` untuk DeepL — body form tidak pernah dilog). JANGAN kirim key lewat query string: Display error reqwest menyertakan URL lengkap sehingga key bocor ke log (temuan review 2026-12-05 — sudah diperbaiki). |
+| Rotasi | Rotasi tiap 6 bulan / tiap pergantian maintainer / segera bila dicurigai bocor. Prosedur bocor: §7.3. |
+| Fail closed | `MT_ENABLED=true` tanpa key provider utama → startup gagal (`Config::validate`). Tanpa key, fitur mati (501), bukan jalan dengan key placeholder. |
+
+### 12.2 Aliran data ke pihak ketiga — apa yang keluar dari server
+
+| Tujuan | Yang dikirim | Risiko & pengendali |
+|---|---|---|
+| DeepL (berbayar) | Judul + sinopsis (teks metadata) | Teks disimpan DeepL sesuai ketentuan berbayar; JANGAN kirim teks bila key Free (dilarang §12.1). |
+| Google Translation (cadangan) | Judul + sinopsis, hanya bila DeepL gagal | Sama seperti DeepL; key lewat header, bukan query string. |
+| Ollama / TranslateGemma (self-hosted) | Teks dialog hasil OCR (bukan gambar) | Tetap di server sendiri — jalur paling privat. Pastikan Ollama hanya listen di `127.0.0.1` / jaringan internal, JANGAN expose ke internet tanpa auth. |
+| OCR sidecar | Byte halaman (base64) + bahasa sumber | Sidecar milik sendiri / tepercaya; key lewat header `Authorization`. Bila sidecar pihak ketiga, perlakukan seperti Gemini (butuh persetujuan owner). |
+| Gemini free tier (cadangan halaman) | Byte halaman + prompt | **Paling berisiko:** halaman komik (karya berhak cipta) keluar ke Google dan boleh dipakai training. Hanya aktif bila opt-in §12.1, dan JANGAN jadikan jalur utama. |
+
+**Yang TIDAK PERNAH keluar dari server:** API key MT, IP pengguna
+(hanya hash ber-pepper, §12.5), cookie sesi, `DATABASE_URL`,
+byte halaman ke sembarang pihak selain provider di tabel atas.
+
+### 12.3 Byte halaman & hasil translate — penyimpanan
+
+- Byte halaman asli hanya di memori selama proses translate, lalu
+  dibuang. **Tidak pernah** ditulis ke disk/database/log. Batas ukuran
+  15 MB per halaman (`MAX_PAGE_BYTES`) supaya satu halaman raksasa
+  tidak menghabiskan memori worker.
+- Hasil translate halaman disimpan sebagai **overlay JSON** (kotak +
+  teks terjemahan), bukan gambar baru. Mode `image` belum didukung
+  (501) — jangan mengarang gambar hasil translate.
+- Cache translate: metadata + overlay maks 30 hari
+  (`MT_TRANSLATION_CACHE_TTL_DAYS`), gambar hasil translate maks
+  7 hari (`MT_TRANSLATED_IMAGE_TTL_DAYS`), lalu dihapus otomatis
+  (job cleanup 03:00 WIB). Sampai Postgres (sqlx) terhubung, cache
+  masih in-memory per instance dan hilang saat restart — jangan
+  mengklaim persistensi Postgres sudah jalan.
+- Bila chapter sumber di-takedown, **hasil translate-nya ikut
+  dihapus** dalam tenggat yang sama (24–48 jam, §4.3): hapus entri
+  `translation_cache` + `translation_page_cache` terkait dan pastikan
+  tidak ada lagi yang menyajikan hasil translate chapter itu.
+
+### 12.4 Label MT — kejujuran ke pembaca (wajib)
+
+- Setiap hasil MT wajib menampilkan label yang terlihat:
+  **"Diterjemahkan otomatis (mesin). Bukan terjemahan resmi grup
+  scanlation."** (`MT_NOTE`, dikirim di setiap respons translate).
+- Jangan pernah menampilkan hasil MT seolah-olah terjemahan grup
+  scanlation tertentu, dan jangan menghapus kredit MangaDex / grup
+  asal dari halaman hasil translate (§4.1 tetap berlaku).
+- Sediakan jalan kembali ke teks asli / bahasa sumber (toggle
+  Asli–Terjemahan di reader, tanggung jawab Itam/frontend).
+
+### 12.5 Kuota, anggaran & IP — anti-abuse
+
+- **IP untuk kuota diambil dari koneksi TCP langsung**
+  (`ConnectInfo`), BUKAN dari header — kecuali `TRUSTED_PROXY=true`
+  (hanya bila di belakang reverse proxy tepercaya yang menghapus /
+  menulis ulang `X-Forwarded-For`). Header itu bisa dipalsukan siapa
+  saja; mempercayainya begitu saja (perilaku lama) membuat penyerang
+  bisa ganti-ganti IP dan mengakali kuota (temuan review Awi,
+  2026-12-05 — sudah diperbaiki).
+- **IP hanya disimpan sebagai hash SHA-256 BER-PEPPER**
+  (`MT_IP_HASH_PEPPER`, acak ≥32 karakter dari Vault, wajib di
+  production bila MT aktif). Hash SHA-256 polos dari IP mudah
+  di-brute-force (ruang IPv4 kecil) — tanpa pepper, "hash" itu sama
+  saja dengan IP mentah. Jangan pernah log / kembalikan subject key
+  ke klien.
+- **Batas per peminta (fail closed):** halaman 10/hari anonim,
+  30/hari user login; metadata 20.000 karakter/hari per peminta
+  (`MT_METADATA_CHARS_PER_DAY_PER_SUBJECT`). Tanpa batas metadata
+  per peminta (perilaku lama), satu IP anonim bisa menghabiskan
+  seluruh anggaran harian DeepL (temuan review Awi, 2026-12-05 —
+  sudah diperbaiki).
+- **Anggaran harian global** `MT_DAILY_CHAR_BUDGET` (default 2 juta
+  karakter) dicek SEBELUM provider dipanggil; bila habis → 429 +
+  `Retry-After` sampai tengah malam WIB. Tanpa billing aktif, sistem
+  TIDAK PERNAH menagih otomatis — bila jatah habis, berhenti dengan
+  jujur.
+- Cache HIT tidak mengurangi kuota. Kuota masih in-memory (hilang
+  saat restart, tidak persisten antar-instance) sampai tabel
+  `translation_usage_daily` terhubung via sqlx — jangan mengklaim
+  kuota sudah persisten.
+
+### 12.6 Temuan review Awi atas implementasi Aldi (2026-12-05)
+
+Semua temuan di bawah sudah diperbaiki di working copy (lihat
+riwayat file); dicatat di sini supaya tidak terulang.
+
+| ID | Temuan | Tingkat | Perbaikan |
+|---|---|---|---|
+| AWI-MT-01 | API key Google dikirim sebagai query string `?key=...` — Display error reqwest menyertakan URL lengkap, key bocor ke log saat request gagal | HIGH | Key dikirim lewat header `x-goog-api-key` (`src/services/translation.rs`); aturan larangan query string ditambahkan ke §1.3 |
+| AWI-MT-02 | Default `MT_DEEPL_API_URL` adalah Free API (`api-free.deepl.com`) — teks boleh dipakai training; default yang berbahaya | HIGH | Default diganti ke endpoint berbayar di `config.rs` + `.env.example`; `Config::validate` menolak Free API di production |
+| AWI-MT-03 | Hash IP kuota tanpa pepper (SHA-256 polos dari IP) — mudah di-brute-force, sama saja dengan IP mentah | MEDIUM | Hash ber-pepper `MT_IP_HASH_PEPPER` (wajib di production); `subject_key_for_ip` jadi method instance |
+| AWI-MT-04 | `X-Forwarded-For` dipercaya tanpa syarat untuk kuota — bisa dipalsukan untuk mengakali kuota + menghabiskan anggaran DeepL | MEDIUM | IP dari `ConnectInfo` (koneksi TCP); header hanya bila `TRUSTED_PROXY=true`; `main.rs` memakai `into_make_service_with_connect_info` |
+| AWI-MT-05 | Endpoint metadata tanpa batas per peminta — satu IP bisa menghabiskan seluruh anggaran harian DeepL | MEDIUM | Batas `MT_METADATA_CHARS_PER_DAY_PER_SUBJECT` (default 20.000/hari/peminta), 429 bila habis |
+| AWI-MT-06 | Fallback otomatis ke Gemini free tier mengirim halaman komik ke Google (boleh dipakai training) tanpa persetujuan eksplisit | MEDIUM | Opt-in `MT_GEMINI_FREE_TIER_OK` (default false); production menolak start tanpa itu bila jalur Gemini dipakai |
+| AWI-MT-07 | Cache + penghitung kuota/anggaran masih in-memory (bukan Postgres) — hilang saat restart, tidak persisten antar-instance | LOW (diketahui) | Didokumentasikan jujur di §12.3/§12.5; TODO: hubungkan migrasi 000009 via sqlx (Dona/Aldi). Bukan dibiarkan seolah-olah sudah persisten |
+| AWI-MT-08 | `POST /api/translate/page` mengambil byte halaman dulu baru cek cache (desain menulis cek cache dulu) | LOW | Perilaku user sama (HIT tetap tanpa kuota/provider); dicatat sebagai penyimpangan, bukan diperbaiki diam-diam |
+
+**Yang diperiksa dan dinyatakan BERSIH (tidak ada temuan):**
+
+- DeepL: `auth_key` dikirim sebagai field form; body tidak pernah
+  dilog (komentar + kode sudah benar).
+- Gemini & OCR sidecar: key sudah lewat header (`x-goog-api-key`,
+  `Authorization: Bearer`).
+- Error ke klien: `ApiError::Internal` mengembalikan pesan umum
+  ("kesalahan internal") — detail teknis hanya di log server
+  (`errors.rs`). Pesan validasi tidak mengandung secret.
+- `translate_metadata` / `translate_page`: chapter `id` asli tidak
+  pernah diterjemahkan (409), external-only ditolak (404),
+  `targetLang` hanya `id`, `pageIndex` divalidasi terhadap jumlah
+  halaman, ukuran halaman dibatasi 15 MB.
+- Secret scan: tidak ada API key / token asli di kode translate
+  maupun `.env.example` (hanya placeholder `CHANGE_ME_…`).
+- `cargo build` / `cargo test` BELUM bisa dijalankan (tidak ada
+  toolchain Rust di VM) — perbaikan di atas diverifikasi dengan
+  pengecekan keseimbangan kurung + referensi silang simbol, BUKAN
+  dengan kompilasi. Jangan klaim kode ini compile sebelum
+  `cargo build` dijalankan.
+

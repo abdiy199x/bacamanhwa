@@ -12,10 +12,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{TTL_CATALOG, TTL_CHAPTER_FEED, TTL_MANGA_DETAIL, TTL_TAGS};
 use crate::errors::{ApiError, ApiResult};
-use crate::models::manga::{ChapterListResponse, TitleDetail, TitleSummary};
+use crate::models::manga::{
+    ChapterItem, ChapterListResponse, ChapterTranslationInfo, DetailTranslationInfo,
+    TitleDetail, TitleSummary,
+};
 use crate::services::catalog;
 use crate::services::chapter_resolver::ChapterResolver;
-use crate::services::mangadex::ListMangaParams;
+use crate::services::mangadex::{ListMangaParams, MangaDexManga};
 use crate::state::AppState;
 
 #[derive(Debug, Deserialize)]
@@ -165,14 +168,144 @@ pub async fn get_title(
         return Ok(Json(hit));
     }
     let manga = state.mangadex.get_manga(&manga_id).await?;
-    let detail = catalog::to_title_detail(&manga).ok_or_else(|| {
+    let mut detail = catalog::to_title_detail(&manga).ok_or_else(|| {
         ApiError::NotFound("judul di luar cakupan KR/CN/JP".into())
     })?;
+    // Auto-wiring translate (§2.6 desain): sinopsis + judul diterjemahkan
+    // bila tidak ada versi `id`; hasil ikut di-cache bersama detail
+    // (TTL_MANGA_DETAIL). Detail yang di-cache sebelum MT diaktifkan
+    // tetap tampil tanpa terjemahan sampai TTL-nya habis — bukan bug.
+    enrich_title_translation(&state, &manga, &mut detail).await;
     state
         .cache
         .set_json(&cache_key, &detail, TTL_MANGA_DETAIL)
         .await;
     Ok(Json(detail))
+}
+
+/// Nama bahasa untuk catatan MT di detail (Indonesia).
+fn display_language_name(lang: &str) -> &'static str {
+    match lang {
+        "id" => "Bahasa Indonesia",
+        "en" => "Bahasa Inggris",
+        "ms" => "Bahasa Melayu",
+        "pt-br" => "Bahasa Portugis (Brasil)",
+        "pt" => "Bahasa Portugis",
+        "ja" => "Bahasa Jepang",
+        "ko" => "Bahasa Korea",
+        "zh" => "Bahasa Mandarin",
+        "es" => "Bahasa Spanyol",
+        "fr" => "Bahasa Prancis",
+        "de" => "Bahasa Jerman",
+        "ru" => "Bahasa Rusia",
+        "th" => "Bahasa Thailand",
+        "vi" => "Bahasa Vietnam",
+        _ => "bahasa lain",
+    }
+}
+
+/// Auto-wiring translate untuk detail judul (§2.6 desain).
+/// - `title` tetap teks asli; terjemahannya (bila ada) di `titleTranslated`.
+/// - `description` diganti di tempat oleh teks MT bila berhasil; bila MT
+///   gagal / anggaran habis, sinopsis asli tetap tampil + flag
+///   `translationFailed` (detail TIDAK 500 karena MT — hanya endpoint
+///   eksplisit `POST /api/translate/metadata` yang 502).
+/// - Bila MT mati (MT_ENABLED=false): semua flag default, teks asli,
+///   tanpa panggilan provider.
+async fn enrich_title_translation(
+    state: &AppState,
+    manga: &MangaDexManga,
+    detail: &mut TitleDetail,
+) {
+    let mut info = DetailTranslationInfo::default();
+    let Some(attrs) = manga.attributes.as_ref() else {
+        detail.translation = info;
+        return;
+    };
+    if !state.translation.enabled() {
+        detail.translation = info;
+        return;
+    }
+    // Judul — terjemahan disimpan terpisah di `titleTranslated`.
+    let (title_text, title_lang) =
+        catalog::title_with_lang(&attrs.title, &attrs.alt_titles, &["id", "en"]);
+    if !title_lang.is_empty() && title_lang != "id" && title_text != "Tanpa judul" {
+        match state
+            .translation
+            .translate_text(&title_text, &title_lang, "id")
+            .await
+        {
+            Ok(t) if t.machine_translated => {
+                detail.title_translated = Some(t.text);
+                info.machine_translated = true;
+                info.provider = t.provider.clone();
+                info.source_language = Some(t.source_language.clone());
+                info.fields_translated.push("title".to_string());
+            }
+            _ => {
+                // MT dicoba tapi gagal (atau anggaran habis): judul asli
+                // tetap tampil; tandai supaya UI bisa menawarkan coba lagi.
+                info.translation_failed = true;
+                info.source_language = Some(title_lang.clone());
+            }
+        }
+    }
+    // Sinopsis — diganti di tempat bila MT berhasil.
+    if let Some((desc_text, desc_lang)) = catalog::description_with_lang(&attrs.description)
+    {
+        if desc_lang != "id" {
+            match state
+                .translation
+                .translate_text(&desc_text, &desc_lang, "id")
+                .await
+            {
+                Ok(t) if t.machine_translated => {
+                    detail.summary.description = Some(t.text);
+                    info.machine_translated = true;
+                    // Sinopsis menentukan provider/bahasa sumber di info
+                    // (judul bisa beda bahasa sumbernya).
+                    info.provider = t.provider.clone();
+                    info.source_language = Some(t.source_language.clone());
+                    info.fields_translated.push("description".to_string());
+                }
+                _ => {
+                    info.translation_failed = true;
+                    info.source_language = Some(desc_lang.clone());
+                }
+            }
+        }
+    }
+    if info.machine_translated {
+        let src = info.source_language.as_deref().unwrap_or("bahasa lain");
+        info.note = Some(format!(
+            "Diterjemahkan otomatis dari {}. Bukan terjemahan resmi grup scanlation.",
+            display_language_name(src)
+        ));
+    }
+    detail.translation = info;
+}
+
+/// Isi `translationAvailable` + `translation` satu chapter (desain §1.2).
+/// `available` = MT aktif + hosted + bahasa bukan `id`: artinya tombol
+/// "Terjemahkan halaman ini" boleh tampil, BUKAN berarti terjemahan
+/// sudah di-cache (itu dijawab `GET /api/translate/page/status`).
+/// Daftar chapter yang di-cache sebelum MT diaktifkan kehilangan flag
+/// ini sampai TTL feed chapter habis — bukan bug.
+fn enrich_chapter_translation(state: &AppState, item: &mut ChapterItem) {
+    let available =
+        state.translation.enabled() && !item.external_only && item.language != "id";
+    item.translation_available = available;
+    item.translation = if available {
+        Some(ChapterTranslationInfo {
+            machine_translated: false,
+            source_language: item.language.clone(),
+            target_language: "id".to_string(),
+            note: "Terjemahan mesin tersedia per halaman lewat tombol Terjemahkan."
+                .to_string(),
+        })
+    } else {
+        None
+    };
 }
 
 /// GET /api/tags — daftar tag MangaDex (cache 24 jam).
@@ -253,7 +386,12 @@ pub async fn get_chapters(
     }
 
     let resolver = ChapterResolver::new(&state.mangadex);
-    let chapters = resolver.resolve(&manga_id, &preferred).await?;
+    let mut chapters = resolver.resolve(&manga_id, &preferred).await?;
+    // Auto-wiring translate (§1.2 desain): `translationAvailable` per
+    // chapter — sebelum respons di-cache, supaya flag ikut tersimpan.
+    for item in chapters.iter_mut() {
+        enrich_chapter_translation(&state, item);
+    }
     let total = chapters.len();
     let hosted = chapters.iter().filter(|c| !c.external_only).count();
     let response = ChapterListResponse {
@@ -290,20 +428,28 @@ pub async fn get_chapter_meta(
     // Reuse logika banner dari resolver lewat konstruksi manual di sini:
     // satu chapter saja, tanpa fallback (fallback hanya bermakna per manga).
     let hosted = variant.is_hosted();
-    Ok(Json(crate::models::manga::ChapterItem {
+    // `mismatch` dihitung SEBELUM literal: `variant.language` dipindah
+    // ke field `language` di bawah, jadi tidak bisa dipakai lagi sesudahnya
+    // (bug laten use-after-move — lolos karena cargo build belum jalan).
+    let mismatch = variant.language != requested;
+    let mut item = crate::models::manga::ChapterItem {
         id: variant.id,
         number: variant.chapter.unwrap_or_default(),
         title: variant.title,
         language: variant.language,
         external_only: !hosted,
         language_requested: Some(requested.clone()),
-        language_mismatch: variant.language != requested,
+        language_mismatch: mismatch,
         banner: if hosted { None } else {
             Some("Chapter ini hanya tersedia sebagai tautan resmi penerbit.".to_string())
         },
         external_url: variant.external_url,
         pages: if hosted { variant.pages } else { 0 },
-    }))
+        translation_available: false,
+        translation: None,
+    };
+    enrich_chapter_translation(&state, &mut item);
+    Ok(Json(item))
 }
 
 // (Pemetaan origin kr/cn/jp -> ko/zh/ja ada di `origin_languages` di atas;

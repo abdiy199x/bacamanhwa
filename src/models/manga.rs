@@ -82,6 +82,72 @@ pub struct TitleSummary {
     pub description: Option<String>,
 }
 
+/// Info translate otomatis untuk detail judul (desain §2.6).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetailTranslationInfo {
+    /// true bila setidaknya satu field tampil sebagai teks MT.
+    #[serde(default)]
+    pub machine_translated: bool,
+    /// Provider yang menghasilkan MT (hanya bila ada field yang MT).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// Bahasa sumber teks yang diterjemahkan (bahasa sinopsis bila
+    /// sinopsis diterjemahkan, bila tidak bahasa judul).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_language: Option<String>,
+    /// Bahasa target — selalu `id` di desain ini.
+    #[serde(default = "default_target_lang")]
+    pub target_language: String,
+    /// Field yang benar-benar diterjemahkan mesin (`title`,
+    /// `description`, atau keduanya). Field yang sudah `id` asli
+    /// tidak masuk daftar ini.
+    #[serde(default)]
+    pub fields_translated: Vec<String>,
+    /// true bila MT dicoba untuk setidaknya satu field tapi gagal
+    /// (provider mati / anggaran habis) — teks asli tetap tampil.
+    #[serde(default)]
+    pub translation_failed: bool,
+    /// Catatan untuk UI, mis. "Diterjemahkan otomatis dari Bahasa
+    /// Inggris. Bukan terjemahan resmi grup scanlation."
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+fn default_target_lang() -> String {
+    "id".to_string()
+}
+
+impl Default for DetailTranslationInfo {
+    fn default() -> Self {
+        Self {
+            machine_translated: false,
+            provider: None,
+            source_language: None,
+            target_language: "id".to_string(),
+            fields_translated: Vec::new(),
+            translation_failed: false,
+            note: None,
+        }
+    }
+}
+
+/// Info translate per chapter di daftar chapter (desain §1.2).
+/// `machineTranslated` di daftar chapter selalu false — chapter belum
+/// diterjemahkan; translate berjalan on-demand per halaman.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChapterTranslationInfo {
+    #[serde(default)]
+    pub machine_translated: bool,
+    #[serde(default)]
+    pub source_language: String,
+    #[serde(default)]
+    pub target_language: String,
+    #[serde(default)]
+    pub note: String,
+}
+
 /// Detail satu judul (GET /api/titles/{id}).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -94,6 +160,16 @@ pub struct TitleDetail {
     pub year: Option<u16>,
     /// Kredit wajib (Acceptable Use MangaDex): tampilkan di halaman detail.
     pub mangadex_url: String,
+    /// Terjemahan judul (MT) bila judul asli bukan `id`; None bila judul
+    /// asli sudah `id` atau MT mati/gagal (desain §2.6). `title` sendiri
+    /// selalu teks asli.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title_translated: Option<String>,
+    /// Info translate otomatis detail (desain §2.6). Selalu ada;
+    /// `machineTranslated: false` + `fieldsTranslated: []` berarti
+    /// semua teks yang tampil adalah teks asli.
+    #[serde(default)]
+    pub translation: DetailTranslationInfo,
 }
 
 /// Satu chapter hasil ChapterResolver. Sama dengan `Chapter` di TS, plus
@@ -128,6 +204,17 @@ pub struct ChapterItem {
     pub external_url: Option<String>,
     /// Jumlah halaman hosted; 0 bila external-only.
     pub pages: u32,
+    /// true bila chapter ini BISA diterjemahkan on-demand per halaman:
+    /// MT aktif + hosted + bahasa bukan `id`. false bila `language ==
+    /// "id"` atau `external_only`. Ini berarti tombol "Terjemahkan"
+    /// boleh tampil, BUKAN berarti terjemahan sudah di-cache — status
+    /// cache per halaman dijawab `GET /api/translate/page/status`.
+    /// Diisi controller (resolver sengaja tidak tahu MT, desain §1).
+    #[serde(default)]
+    pub translation_available: bool,
+    /// Info translate (hanya ada bila `translationAvailable == true`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub translation: Option<ChapterTranslationInfo>,
 }
 
 /// Respons daftar chapter: sudah ter-dedupe per nomor chapter.

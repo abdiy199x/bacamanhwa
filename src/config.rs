@@ -40,6 +40,15 @@ pub struct Config {
     pub default_languages: Vec<String>,
     /// Rate limit API internal per menit per IP (lihat .env.example).
     pub rate_limit_api_per_minute: u32,
+    /// `true` HANYA bila server berjalan di belakang reverse proxy
+    /// tepercaya yang menghapus/menulis ulang header X-Forwarded-For
+    /// (mis. nginx/Caddy yang dikonfigurasi benar). Bila false (default),
+    /// header X-Forwarded-For/X-Real-IP DIABAIKAN untuk kuota — IP
+    /// diambil dari koneksi TCP langsung — supaya header itu tidak bisa
+    /// dipalsukan untuk mengakali kuota translate (lihat
+    /// docs/SECURITY.md §12.5). Jangan set true di server yang langsung
+    /// menghadap internet.
+    pub trusted_proxy: bool,
 
     // --- Translate otomatis (MT) — lihat docs/API_CONTRACT.md §10 ---
     // Semua key HANYA dari env/Vault, tidak pernah di-log atau di-commit.
@@ -52,9 +61,12 @@ pub struct Config {
     pub mt_provider: String,
     /// Provider metadata cadangan bila utama gagal: "google" | "deepl".
     pub mt_provider_fallback: String,
-    /// DeepL API key. Endpoint default = Free API (api-free.deepl.com);
-    /// bila memakai paket berbayar, isi MT_DEEPL_API_URL dengan
-    /// https://api.deepl.com/v2/translate.
+    /// DeepL API key. Endpoint default = API BERBAYAR
+    /// (api.deepl.com). Endpoint Free (api-free.deepl.com) DILARANG
+    /// di production — teks layanan gratis boleh dipakai DeepL untuk
+    /// training + disimpan permanen (lihat docs/SECURITY.md §12).
+    /// Jangan pernah mengarahkan MT_DEEPL_API_URL ke api-free di
+    /// production; validasi startup menolaknya (lihat `validate`).
     pub mt_deepl_api_key: Option<String>,
     pub mt_deepl_api_url: String,
     /// Google Cloud Translation (fallback). Dipakai lewat endpoint v2
@@ -74,10 +86,28 @@ pub struct Config {
     pub mt_ocr_api_url: Option<String>,
     pub mt_ocr_api_key: Option<String>,
     /// Gemini free tier (cadangan halaman). Model default gemini-2.5-flash.
+    /// Free tier Google BOLEH memakai konten untuk training — karena itu
+    /// pemakaian Gemini untuk halaman komik WAJIB opt-in eksplisit lewat
+    /// `mt_gemini_free_tier_ok` (lihat `validate`).
     pub mt_gemini_api_key: Option<String>,
     pub mt_gemini_model: String,
+    /// Opt-in eksplisit bahwa halaman komik boleh dikirim ke Gemini free
+    /// tier (yang kontennya boleh dipakai Google untuk training).
+    /// Default false. Tanpa ini, production menolak start bila jalur
+    /// Gemini dipakai sebagai provider/cadangan halaman.
+    pub mt_gemini_free_tier_ok: bool,
     /// Anggaran karakter MT per hari (semua provider). Default 2.000.000.
     pub mt_daily_char_budget: u64,
+    /// Batas karakter metadata per hari PER PEMINTA (per IP hash / user),
+    /// supaya satu IP tidak bisa menghabiskan seluruh anggaran harian
+    /// DeepL. Default 20.000 (≈ 20–40 sinopsis/hari per peminta).
+    pub mt_metadata_chars_per_day_per_subject: u64,
+    /// Pepper server-side untuk hash IP kuota (lihat
+    /// `TranslationService::subject_key_for_ip`). Tanpa pepper, hash
+    /// SHA-256 dari IP mentah mudah di-brute-force (ruang IPv4 kecil).
+    /// Wajib di production bila MT aktif; isi acak ≥32 karakter dari
+    /// Vault/env, JANGAN commit, rotasi bersama secret lain.
+    pub mt_ip_hash_pepper: Option<String>,
     /// Kuota halaman translate per hari: anonim (per IP hash) / login.
     pub mt_translate_pages_per_day_anon: u32, // default 10
     pub mt_translate_pages_per_day_user: u32, // default 30
@@ -121,13 +151,14 @@ impl Config {
                 .filter(|s| !s.is_empty())
                 .collect(),
             rate_limit_api_per_minute: env_parse("RATE_LIMIT_API_PER_MINUTE", 60),
+            trusted_proxy: env_parse("TRUSTED_PROXY", false),
             mt_enabled: env_parse("MT_ENABLED", false),
             mt_provider: env("MT_PROVIDER").unwrap_or_else(|| "deepl".to_string()),
             mt_provider_fallback: env("MT_PROVIDER_FALLBACK")
                 .unwrap_or_else(|| "google".to_string()),
             mt_deepl_api_key: env("MT_DEEPL_API_KEY"),
             mt_deepl_api_url: env("MT_DEEPL_API_URL")
-                .unwrap_or_else(|| "https://api-free.deepl.com/v2/translate".to_string()),
+                .unwrap_or_else(|| "https://api.deepl.com/v2/translate".to_string()),
             mt_google_api_key: env("MT_GOOGLE_API_KEY"),
             mt_page_provider: env("MT_PAGE_PROVIDER")
                 .unwrap_or_else(|| "translate_gemma".to_string()),
@@ -142,7 +173,13 @@ impl Config {
             mt_gemini_api_key: env("MT_GEMINI_API_KEY"),
             mt_gemini_model: env("MT_GEMINI_MODEL")
                 .unwrap_or_else(|| "gemini-2.5-flash".to_string()),
+            mt_gemini_free_tier_ok: env_parse("MT_GEMINI_FREE_TIER_OK", false),
             mt_daily_char_budget: env_parse("MT_DAILY_CHAR_BUDGET", 2_000_000u64),
+            mt_metadata_chars_per_day_per_subject: env_parse(
+                "MT_METADATA_CHARS_PER_DAY_PER_SUBJECT",
+                20_000u64,
+            ),
+            mt_ip_hash_pepper: env("MT_IP_HASH_PEPPER"),
             mt_translate_pages_per_day_anon: env_parse(
                 "MT_TRANSLATE_PAGES_PER_DAY_ANON",
                 10u32,
@@ -209,6 +246,40 @@ impl Config {
             {
                 return Err(
                     "MT_PAGE_PROVIDER dan MT_PAGE_FALLBACK keduanya gemini tapi MT_GEMINI_API_KEY kosong"
+                        .to_string(),
+                );
+            }
+            // Fail closed (keamanan MT, lihat docs/SECURITY.md §12):
+            // - DeepL Free API DILARANG di production: teks layanan
+            //   gratis boleh dipakai DeepL untuk training + disimpan
+            //   permanen. Pakai endpoint berbayar (api.deepl.com).
+            if self.app_env == "production"
+                && self.mt_deepl_api_url.contains("api-free.deepl.com")
+            {
+                return Err(
+                    "MT_DEEPL_API_URL masih mengarah ke Free API (api-free.deepl.com) — dilarang di production; ganti ke https://api.deepl.com/v2/translate dan pakai API key berbayar"
+                        .to_string(),
+                );
+            }
+            // - Gemini free tier WAJIB opt-in eksplisit: konten yang
+            //   dikirim boleh dipakai Google untuk training. Tanpa
+            //   MT_GEMINI_FREE_TIER_OK=true, production menolak start
+            //   bila jalur halaman memakai Gemini.
+            if self.app_env == "production"
+                && !self.mt_gemini_free_tier_ok
+                && (self.mt_page_provider == "gemini" || self.mt_page_fallback == "gemini")
+            {
+                return Err(
+                    "jalur translate halaman memakai Gemini free tier tapi MT_GEMINI_FREE_TIER_OK=false — konten halaman boleh dipakai Google untuk training; isi MT_GEMINI_FREE_TIER_OK=true hanya bila owner menyetujui, atau ganti provider/cadangan halaman ke self-hosted"
+                        .to_string(),
+                );
+            }
+            // - Hash IP kuota tanpa pepper = IP mentah yang tersamar
+            //   (ruang IPv4 mudah di-brute-force). Pepper wajib di
+            //   production bila MT aktif.
+            if self.app_env == "production" && self.mt_ip_hash_pepper.is_none() {
+                return Err(
+                    "MT_ENABLED=true di production tapi MT_IP_HASH_PEPPER kosong — isi pepper acak >=32 karakter di Vault/env (lihat docs/SECURITY.md §12.5)"
                         .to_string(),
                 );
             }

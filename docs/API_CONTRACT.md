@@ -108,6 +108,21 @@ Detail satu judul: bentuk `Title` + `authors`, `artists`, `year`,
 `mangadexUrl` (kredit wajib ke MangaDex). 404 bila id tidak ada atau judul
 di luar KR/CN/JP.
 
+Auto-wiring translate (§2.6 desain — `GET /api/titles/{id}` saja,
+sinopsis di katalog TIDAK diterjemahkan):
+- `title` selalu teks asli (id → en → bahasa apa pun); terjemahan
+  judul (bila ada) ada di `titleTranslated` (null bila judul asli
+  sudah `id` atau MT mati/gagal).
+- `description` diganti di tempat oleh teks MT bila sinopsis tidak ada
+  versi `id` dan MT berhasil; bila MT gagal/anggaran habis, sinopsis
+  asli tetap tampil (detail TIDAK 500 karena MT).
+- Objek `translation`: `{ "machineTranslated", "provider"?,
+  "sourceLanguage"?, "targetLanguage": "id", "fieldsTranslated":
+  ["title"|"description"], "translationFailed", "note"? }`.
+  `machineTranslated: false` + `fieldsTranslated: []` berarti semua
+  teks yang tampil adalah teks asli. Bila MT mati (`MT_ENABLED=false`),
+  objek berisi nilai default dan tidak ada panggilan provider.
+
 ### `GET /api/tags`
 
 ```json
@@ -138,7 +153,9 @@ Respons:
       "languageMismatch": true,
       "banner": "Chapter ini ditampilkan dalam Bahasa Melayu karena versi Bahasa Indonesia hanya tautan resmi.",
       "externalUrl": null,
-      "pages": 12
+      "pages": 12,
+      "translationAvailable": true,
+      "translation": { "machineTranslated": false, "sourceLanguage": "ms", "targetLanguage": "id", "note": "Terjemahan mesin tersedia per halaman lewat tombol Terjemahkan." }
     },
     {
       "id": "uuid-chapter-2",
@@ -181,6 +198,15 @@ Aturan resolver (implementasi: `src/services/chapter_resolver.rs`):
 > frontend: tombol eksplisit "Buka di Situs Resmi" dari `externalUrl`
 > (saat ini panel external-only hanya punya tombol kembali) — TODO Itam
 > bila tombol itu diputuskan tampil.
+>
+> `translationAvailable` (desain §1.2): true bila MT aktif + chapter
+> hosted + bahasa bukan `id`; false bila `language == "id"`, chapter
+> external-only, atau MT mati. Artinya tombol "Terjemahkan halaman ini"
+> boleh tampil — BUKAN berarti terjemahan sudah di-cache (status cache
+> per halaman dijawab `GET /api/translate/page/status`).
+> `translation.machineTranslated` di daftar chapter selalu false
+> (chapter belum diterjemahkan; translate berjalan on-demand per
+> halaman). Field ini juga additive — TODO Itam: tambah ke tipe TS.
 
 ### `GET /api/chapters/{id}` (alias rancangan awal)
 
@@ -318,6 +344,12 @@ Respons 200: `{ "mangaId", "targetLang", "translations": { "title"?:
 dikembalikan apa adanya dengan `machineTranslated: false`. Bila MT
 gagal total → `502 UPSTREAM_UNAVAILABLE` (endpoint eksplisit; alur
 katalog/detail memakai teks asli + flag gagal, bukan 502).
+Kuota metadata PER PEMINTA (temuan review Awi, 2026-12-05):
+`MT_METADATA_CHARS_PER_DAY_PER_SUBJECT` karakter/hari per IP hash
+(default 20.000); bila habis → `429 TRANSLATION_BUDGET_EXCEEDED`.
+IP untuk kuota diambil dari koneksi TCP langsung, bukan dari header
+`X-Forwarded-For` — kecuali `TRUSTED_PROXY=true` (lihat
+docs/SECURITY.md §12.5).
 
 ### `POST /api/translate/page`
 
@@ -337,6 +369,12 @@ Respons 200 (mode overlay):
 "cached": false, "boxes": [{ "x", "y", "width", "height",
 "sourceText", "translatedText", "confidence"? }], "untranslatedBoxes",
 "note" }`. Koordinat kotak relatif 0–1000 terhadap gambar asli.
+
+Urutan cek cache (diperbaiki 2026-12-05, penyimpangan #3): cache dicek
+SEBELUM byte halaman diambil — kunci memakai hash konten chapter dari
+at-home (`AtHomeChapter.hash`), bukan SHA-256 byte halaman. Cache HIT
+tidak mengambil byte, tidak mengurangi kuota, dan tidak memanggil
+provider. Kuota dicek setelah cache dan sebelum ambil byte.
 
 ### `GET /api/translate/page/status?chapterId=&pageIndex=&quality=saver`
 

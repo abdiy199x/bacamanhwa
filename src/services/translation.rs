@@ -129,7 +129,14 @@ pub fn metadata_cache_key(provider: &str, source_lang: &str, target_lang: &str, 
 }
 
 /// Kunci cache halaman overlay (desain §3.4).
-/// `image_hash` = SHA-256 byte halaman asli (saver/full berbeda).
+/// `content_hash` = hash konten chapter dari at-home MangaDex
+/// (`AtHomeChapter.hash`) — BUKAN SHA-256 byte halaman. Hash chapter
+/// tersedia tanpa mengambil byte halaman, sehingga cache bisa dicek
+/// SEBELUM byte diambil (desain §3.2; perbaikan penyimpangan #3).
+/// Hash chapter berubah bila isi chapter berubah, jadi kunci tetap
+/// invalida bila konten berubah. Format kunci berubah dari versi
+/// image-hash; entri lama yatim dan hilang bersama TTL — MT belum
+/// pernah jalan di production, jadi tidak ada entri live.
 pub fn page_cache_key(
     provider: &str,
     chapter_id: &str,
@@ -138,10 +145,10 @@ pub fn page_cache_key(
     source_lang: &str,
     target_lang: &str,
     mode: &str,
-    image_hash: &str,
+    content_hash: &str,
 ) -> String {
     format!(
-        "page-mt:{provider}:{chapter_id}:{page_index}:{quality}:{source_lang}:{target_lang}:{mode}:{image_hash}"
+        "page-mt:{provider}:{chapter_id}:{page_index}:{quality}:{source_lang}:{target_lang}:{mode}:{content_hash}"
     )
 }
 
@@ -241,6 +248,10 @@ pub struct TranslationService {
     /// Halaman translate per (tanggal WIB, subject_key) — pengganti
     /// sementara kolom `pages_translated` di `translation_usage_daily`.
     daily_pages: Arc<Mutex<HashMap<(String, String), u32>>>,
+    /// Karakter metadata per (tanggal WIB, subject_key) — batas
+    /// per-peminta supaya satu IP tidak bisa menghabiskan seluruh
+    /// anggaran harian DeepL (lihat `check_metadata_quota`).
+    daily_metadata_chars: Arc<Mutex<HashMap<(String, String), u64>>>,
 }
 
 impl TranslationService {
@@ -266,6 +277,28 @@ impl TranslationService {
                     config.mt_daily_char_budget
                 );
             }
+            // Peringatan keamanan (lihat docs/SECURITY.md §12): free tier
+            // DeepL/Gemini boleh dipakai vendor untuk training. Di
+            // production, validasi config sudah menolak DeepL Free dan
+            // Gemini tanpa opt-in — peringatan ini untuk dev/staging
+            // supaya tidak ada yang menyalakan keduanya diam-diam.
+            if config.mt_deepl_api_url.contains("api-free.deepl.com") {
+                tracing::warn!(
+                    "MT_DEEPL_API_URL masih Free API (api-free.deepl.com) — teks boleh dipakai DeepL untuk training; DILARANG di production"
+                );
+            }
+            if (config.mt_page_provider == "gemini" || config.mt_page_fallback == "gemini")
+                && !config.mt_gemini_free_tier_ok
+            {
+                tracing::warn!(
+                    "jalur halaman memakai Gemini free tier tanpa MT_GEMINI_FREE_TIER_OK=true — halaman komik boleh dipakai Google untuk training"
+                );
+            }
+            if config.mt_ip_hash_pepper.is_none() {
+                tracing::warn!(
+                    "MT_IP_HASH_PEPPER kosong — hash IP kuota tanpa pepper (lemah, mudah di-brute-force); wajib diisi di production"
+                );
+            }
         }
         let http = Client::builder()
             .timeout(Duration::from_secs(10))
@@ -279,6 +312,7 @@ impl TranslationService {
             limiters,
             daily_chars: Arc::new(Mutex::new(HashMap::new())),
             daily_pages: Arc::new(Mutex::new(HashMap::new())),
+            daily_metadata_chars: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -328,10 +362,58 @@ impl TranslationService {
 
     // -- Kuota halaman per peminta ----------------------------------------
 
-    /// Kunci subjek kuota dari IP: hash SHA-256, BUKAN IP mentah
-    /// (konsisten dengan aturan privasi repo).
-    pub fn subject_key_for_ip(ip: &str) -> String {
-        format!("ip:{}", sha256_hex(&format!("ip:{ip}")))
+    /// Kunci subjek kuota dari IP: hash SHA-256 BER-PEPPER, BUKAN IP
+    /// mentah dan BUKAN hash tanpa garam. SHA-256 polos dari IP mudah
+    /// di-brute-force (ruang IPv4 hanya 2^32) — pepper acak server-side
+    /// (`MT_IP_HASH_PEPPER`, wajib di production) membuat hash tidak
+    /// bisa dibalik tanpa akses ke server. Bila pepper kosong (dev),
+    /// jatuh ke hash tanpa pepper + peringatan startup (lihat `new`).
+    /// Jangan pernah log atau kembalikan subject_key ini ke klien.
+    pub fn subject_key_for_ip(&self, ip: &str) -> String {
+        match &self.config.mt_ip_hash_pepper {
+            Some(pepper) => format!("ip:{}", sha256_hex(&format!("{pepper}:ip:{ip}"))),
+            None => format!("ip:{}", sha256_hex(&format!("ip:{ip}"))),
+        }
+    }
+
+    /// Batas karakter metadata per hari PER PEMINTA. Tanpa ini, satu IP
+    /// anonim bisa menghabiskan seluruh anggaran harian DeepL lewat
+    /// `POST /api/translate/metadata` (biaya + denial untuk semua orang).
+    /// Dicek SEBELUM provider dipanggil; dicatat hanya bila ada teks
+    /// yang benar-benar diterjemahkan (lihat controller).
+    pub async fn check_metadata_quota(
+        &self,
+        subject_key: &str,
+        chars: u64,
+    ) -> Result<(), ApiError> {
+        let today = today_wib();
+        let used = *self
+            .daily_metadata_chars
+            .lock()
+            .await
+            .get(&(today, subject_key.to_string()))
+            .unwrap_or(&0);
+        if used.saturating_add(chars) > self.config.mt_metadata_chars_per_day_per_subject {
+            return Err(ApiError::TranslationBudgetExceeded(
+                seconds_until_midnight_wib(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Catat karakter metadata yang benar-benar diterjemahkan provider
+    /// untuk satu peminta. Cache HIT / passthrough tidak dicatat.
+    pub async fn record_metadata_chars(&self, subject_key: &str, chars: u64) {
+        if chars == 0 {
+            return;
+        }
+        let today = today_wib();
+        *self
+            .daily_metadata_chars
+            .lock()
+            .await
+            .entry((today, subject_key.to_string()))
+            .or_insert(0) += chars;
     }
 
     /// Cek kuota halaman hari ini (belum mengurangi — pengurangan hanya
@@ -767,6 +849,13 @@ impl TranslationService {
     // di skeleton ini. v2 dengan API key dipakai sebagai cadangan sampai
     // service account di-wire (TODO). Perilaku dari sisi pemanggil sama:
     // teks masuk, teks terjemahan keluar.
+    //
+    // KEAMANAN (temuan review Awi, 2026-12-05): API key Google DULU
+    // dikirim sebagai query string `?key=...`. Display error reqwest
+    // menyertakan URL lengkap, sehingga key bisa bocor ke LOG saat
+    // request gagal. Sekarang key dikirim lewat header `x-goog-api-key`
+    // (pola yang sama dengan Gemini di page_translator.rs) — JANGAN
+    // kembalikan ke query string.
 
     async fn google_translate(
         &self,
@@ -789,7 +878,7 @@ impl TranslationService {
         let resp = self
             .http
             .post(url)
-            .query(&[("key", key.as_str())])
+            .header("x-goog-api-key", key)
             .json(&body)
             .send()
             .await

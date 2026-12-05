@@ -344,6 +344,47 @@ img {
   line-height: 1.5;
 }
 
+/* --- Terjemahan mesin (MT) — docs/API_CONTRACT.md §10 ---
+   - Label MT selalu TEKS (bukan warna saja); badge "Terjemahan tersedia"
+     di daftar chapter juga teks dim, bukan pill kedua — satu badge per
+     kartu tetap berlaku (ISO 9241-125).
+   - Kotak overlay: latar surface gelap, teks --text (kontras AA);
+     pointer-events none agar tidak menghalangi navigasi reader. */
+.page-frame {
+  position: relative;
+}
+.mt-overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.mt-box {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 2px 4px;
+  overflow: hidden;
+  background: rgba(20, 20, 28, 0.94);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.25;
+  overflow-wrap: break-word;
+}
+.mt-note {
+  font-size: 12px;
+  color: var(--dim);
+  line-height: 1.5;
+}
+.mt-badge {
+  font-size: 12px;
+  color: var(--dim);
+  white-space: nowrap;
+}
+
 /* Utilitas layout — jarak kelipatan 8px */
 .page {
   max-width: 1200px;

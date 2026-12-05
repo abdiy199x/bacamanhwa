@@ -52,6 +52,68 @@ export type ImageQuality = "saver" | "full";
 /** Hemat Data (saver) adalah DEFAULT — jangan ubah tanpa persetujuan user. */
 export const DEFAULT_IMAGE_QUALITY: ImageQuality = "saver";
 
+// --- Terjemahan mesin (MT) — lihat docs/API_CONTRACT.md §10. -------------
+// Semua hasil MT wajib berlabel machineTranslated + provider + bahasa
+// sumber, dan TIDAK PERNAH diklaim sebagai terjemahan resmi grup scanlation.
+
+/** Satu kotak teks hasil translate halaman (koordinat relatif 0–1000). */
+export interface TranslationBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  sourceText: string;
+  translatedText: string;
+  confidence?: number | null;
+}
+
+/** Hasil POST /api/translate/page (mode overlay). pageIndex 0-based. */
+export interface PageTranslation {
+  mangaId: string;
+  chapterId: string;
+  pageIndex: number;
+  quality: string;
+  sourceLanguage: string;
+  targetLanguage: string;
+  machineTranslated: boolean;
+  provider: string;
+  /** true bila diambil dari cache (tidak mengurangi kuota). */
+  cached: boolean;
+  boxes: TranslationBox[];
+  untranslatedBoxes: number;
+  note: string;
+}
+
+/** Satu field hasil POST /api/translate/metadata. */
+export interface FieldTranslation {
+  text: string;
+  sourceLanguage: string;
+  /** false = teks sudah `id` asli, dikembalikan apa adanya. */
+  machineTranslated: boolean;
+  provider?: string;
+}
+
+/** Respons POST /api/translate/metadata. */
+export interface MetadataTranslationResponse {
+  mangaId: string;
+  targetLang: string;
+  translations: {
+    title?: FieldTranslation;
+    description?: FieldTranslation;
+  };
+  note: string;
+}
+
+/** Respons GET /api/translate/page/status (tanpa memanggil provider MT). */
+export interface PageTranslationStatus {
+  chapterId: string;
+  pageIndex: number;
+  /** true bila halaman ini sudah ada di cache translate. */
+  cached: boolean;
+  targetLang: string;
+  mode: string;
+}
+
 export interface ContinueReadingEntry {
   titleId: string;
   title: string;
