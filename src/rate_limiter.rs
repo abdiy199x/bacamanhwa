@@ -52,7 +52,22 @@ impl TokenBucket {
         Self::new(rpm, rpm / 60.0)
     }
 
+    /// Bucket karakter MT: kapasitas 100.000 karakter/menit
+    /// (lihat desain translate §2.5). Dipakai TranslationService
+    /// sebelum memanggil provider MT.
+    pub fn mt_chars() -> Self {
+        Self::new(100_000.0, 100_000.0 / 60.0)
+    }
+
     pub async fn acquire(&self) {
+        self.acquire_n(1.0).await
+    }
+
+    /// Ambil `n` token. Bila `n` melebihi kapasitas bucket, ambil
+    /// sebanyak kapasitas (kuras bucket) lalu lanjut — jangan menunggu
+    /// selamanya untuk permintaan yang lebih besar dari bucket.
+    pub async fn acquire_n(&self, n: f64) {
+        let want = n.min(self.capacity).max(1.0);
         loop {
             let wait = {
                 let mut state = self.state.lock().await;
@@ -61,12 +76,12 @@ impl TokenBucket {
                 state.tokens =
                     (state.tokens + elapsed * self.refill_per_sec).min(self.capacity);
                 state.last_refill = now;
-                if state.tokens >= 1.0 {
-                    state.tokens -= 1.0;
+                if state.tokens >= want {
+                    state.tokens -= want;
                     return;
                 }
-                // Token kurang dari 1: tunggu sampai cukup untuk 1 token.
-                Duration::from_secs_f64((1.0 - state.tokens) / self.refill_per_sec)
+                // Token kurang dari `want`: tunggu sampai cukup.
+                Duration::from_secs_f64((want - state.tokens) / self.refill_per_sec)
             };
             tokio::time::sleep(wait).await;
         }
@@ -142,6 +157,10 @@ pub struct Limiters {
     pub global: Arc<TokenBucket>,
     pub athome: Arc<TokenBucket>,
     pub breaker: Arc<CircuitBreaker>,
+    /// Bucket karakter MT (100.000 karakter/menit) + breaker MT.
+    /// Dipakai TranslationService; TIDAK dipakai jalur MangaDex.
+    pub mt: Arc<TokenBucket>,
+    pub mt_breaker: Arc<CircuitBreaker>,
 }
 
 impl Limiters {
@@ -150,6 +169,8 @@ impl Limiters {
             global: Arc::new(TokenBucket::global_mangadex(global_rps)),
             athome: Arc::new(TokenBucket::athome_mangadex(athome_rpm)),
             breaker: Arc::new(CircuitBreaker::new()),
+            mt: Arc::new(TokenBucket::mt_chars()),
+            mt_breaker: Arc::new(CircuitBreaker::new()),
         }
     }
 }

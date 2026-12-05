@@ -45,7 +45,9 @@ fn is_saver(quality: &Option<String>) -> bool {
 }
 
 /// Ambil AtHomeServer dari cache (10 mnt) atau upstream (bucket at-home).
-async fn get_at_home_cached(
+/// `pub(crate)` supaya controller translate/page memakai jalur yang SAMA —
+/// jangan menulis jalur pengambilan at-home kedua.
+pub(crate) async fn get_at_home_cached(
     state: &AppState,
     chapter_id: &str,
 ) -> ApiResult<AtHomeServer> {
@@ -64,7 +66,7 @@ async fn get_at_home_cached(
     Ok(server)
 }
 
-fn page_cdn_url(server: &AtHomeServer, filename: &str, saver: bool) -> String {
+pub(crate) fn page_cdn_url(server: &AtHomeServer, filename: &str, saver: bool) -> String {
     let quality = if saver { "data-saver" } else { "data" };
     format!(
         "{}/{}/{}/{}",

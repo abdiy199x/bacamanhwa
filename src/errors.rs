@@ -34,6 +34,19 @@ pub enum ApiError {
     #[error("layanan MangaDex sedang bermasalah")]
     UpstreamUnavailable,
 
+    /// Kuota translate halaman hari ini habis (per IP / per user).
+    /// `retry_after_seconds` = detik sampai tengah malam WIB berikutnya.
+    #[error("kuota terjemahan hari ini habis, coba lagi dalam {0} detik")]
+    TranslationQuotaExceeded(u64),
+
+    /// Anggaran karakter MT hari ini habis.
+    #[error("anggaran terjemahan hari ini habis, coba lagi dalam {0} detik")]
+    TranslationBudgetExceeded(u64),
+
+    /// Chapter sudah berbahasa target — tidak perlu diterjemahkan.
+    #[error("tidak perlu diterjemahkan: {0}")]
+    TranslationNotNeeded(String),
+
     #[error("kesalahan internal")]
     Internal(#[from] anyhow::Error),
 }
@@ -71,6 +84,21 @@ impl IntoResponse for ApiError {
                 StatusCode::SERVICE_UNAVAILABLE,
                 "UPSTREAM_RATE_LIMITED",
                 Some(*secs),
+            ),
+            ApiError::TranslationQuotaExceeded(secs) => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "TRANSLATION_QUOTA_EXCEEDED",
+                Some(*secs),
+            ),
+            ApiError::TranslationBudgetExceeded(secs) => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "TRANSLATION_BUDGET_EXCEEDED",
+                Some(*secs),
+            ),
+            ApiError::TranslationNotNeeded(_) => (
+                StatusCode::CONFLICT,
+                "TRANSLATION_NOT_NEEDED",
+                None,
             ),
             ApiError::UpstreamUnavailable => {
                 (StatusCode::BAD_GATEWAY, "UPSTREAM_UNAVAILABLE", None)

@@ -245,6 +245,9 @@ Skema DB sudah ada (`database/migrations/0001_create_core_tables.sql`).
 | Tag | 24 jam | `tags:all` |
 | Feed chapter (hasil resolver) | 12 mnt (10–15) | `chapters:{mangaId}:{langs}` |
 | At-home server | **10 mnt (MAKS)** | `athome:{chapterId}` |
+| Terjemahan metadata (MT) | 30 hari | `mt:{provider}:{src}:{tgt}:{sha256}` |
+| Overlay halaman translate | 30 hari | `page-mt:{provider}:{chapter}:{page}:{quality}:{src}:{tgt}:{mode}:{imageHash}` |
+| Status halaman translate | 30 hari | `page-mt-status:{provider}:{chapter}:{page}:{quality}:{src}:{tgt}:{mode}` |
 
 - Upstream MangaDex: global **4 req/detik**, at-home **35/menit**
   (di bawah batas MangaDex ~5/dtk, 40/mnt). Token bucket, di-share.
@@ -282,3 +285,61 @@ follow) — tidak dibutuhkan reader.
 
 Keputusan 1–4 perlu dikunci Nasa/QA sebelum production; sampai saat itu
 alias dipertahankan supaya tidak ada pihak yang pecah.
+
+## 10. Translate otomatis ke Bahasa Indonesia (MT)
+
+Keputusan user 2026-12-05: provider **paling bagus** (kualitas
+diutamakan, bukan harga). Metadata: **DeepL** (utama) + **Google**
+(cadangan). Halaman: **TranslateGemma 4B** self-hosted via Ollama
+(utama) + **Gemini free tier** (cadangan/pilot). Detail + biaya jujur:
+lihat `translation-design-aldi-2026-12-05.md` dan riset Putri.
+
+- Fitur mati bila `MT_ENABLED=false` (default): ketiga endpoint di
+  bawah mengembalikan `501 NOT_IMPLEMENTED`.
+- Semua panggilan MT server-side; browser tidak pernah memegang kunci MT.
+- Bahasa target saat ini hanya `id`. Chapter `id` asli tidak pernah
+  diterjemahkan. Hasil MT selalu berlabel `machineTranslated: true` +
+  `provider` + `sourceLanguage` + catatan "Bukan terjemahan resmi grup
+  scanlation".
+- Pre-translate dilarang: tidak ada job yang menerjemahkan chapter di
+  latar belakang. Byte halaman asli hanya di memori, tidak disimpan.
+- Kode error baru: `TRANSLATION_QUOTA_EXCEEDED` (429),
+  `TRANSLATION_BUDGET_EXCEEDED` (429), `TRANSLATION_NOT_NEEDED` (409).
+  Bentuk error sama seperti §1 (`{ "error": { "code", "message",
+  "retry_after_seconds"? } }`).
+
+### `POST /api/translate/metadata`
+
+Terjemahkan judul/sinopsis satu judul (eksplisit). Request:
+`{ "mangaId", "fields": ["title", "description"], "targetLang": "id" }`.
+Respons 200: `{ "mangaId", "targetLang", "translations": { "title"?:
+{ "text", "sourceLanguage", "machineTranslated", "provider"? },
+"description"?: {...} }, "note" }`. Field yang sudah `id` asli
+dikembalikan apa adanya dengan `machineTranslated: false`. Bila MT
+gagal total → `502 UPSTREAM_UNAVAILABLE` (endpoint eksplisit; alur
+katalog/detail memakai teks asli + flag gagal, bukan 502).
+
+### `POST /api/translate/page`
+
+Terjemahkan SATU halaman, on-demand. Request:
+`{ "mangaId", "chapterId", "pageIndex" (0-based), "targetLang": "id",
+"quality": "saver"|"full" (default saver), "mode": "overlay"|"image"
+(default overlay) }`. Validasi resolver: chapter `id` asli → `409
+TRANSLATION_NOT_NEEDED`; external-only → `404 NOT_FOUND`; `pageIndex`
+di luar jumlah halaman → `404 NOT_FOUND`. Kuota: 10 halaman/hari
+anonim (per IP hash), 30/hari user login (aktif setelah auth; sampai
+saat itu semua anonim). Cache HIT tidak mengurangi kuota. Mode `image`
+saat ini → `501 NOT_IMPLEMENTED` (adapter hanya mendukung overlay).
+
+Respons 200 (mode overlay):
+`{ "mangaId", "chapterId", "pageIndex", "quality", "sourceLanguage",
+"targetLanguage", "machineTranslated": true, "provider",
+"cached": false, "boxes": [{ "x", "y", "width", "height",
+"sourceText", "translatedText", "confidence"? }], "untranslatedBoxes",
+"note" }`. Koordinat kotak relatif 0–1000 terhadap gambar asli.
+
+### `GET /api/translate/page/status?chapterId=&pageIndex=&quality=saver`
+
+Tanpa memanggil provider MT: apakah halaman ini sudah ada di cache?
+Respons: `{ "chapterId", "pageIndex", "cached", "targetLang": "id",
+"mode": "overlay" }`. Dipakai reader untuk badge "Terjemahan tersedia".

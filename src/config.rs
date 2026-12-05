@@ -40,6 +40,51 @@ pub struct Config {
     pub default_languages: Vec<String>,
     /// Rate limit API internal per menit per IP (lihat .env.example).
     pub rate_limit_api_per_minute: u32,
+
+    // --- Translate otomatis (MT) — lihat docs/API_CONTRACT.md §10 ---
+    // Semua key HANYA dari env/Vault, tidak pernah di-log atau di-commit.
+    // MT mati (false) = fitur translate nonaktif, endpoint mengembalikan
+    // 501 — jangan pernah jalan dengan key placeholder.
+    /// Saklar utama fitur translate. Default false (mati) supaya tidak
+    /// ada tagihan MT yang tidak disengaja.
+    pub mt_enabled: bool,
+    /// Provider metadata utama: "deepl" (kualitas terbaik) atau "google".
+    pub mt_provider: String,
+    /// Provider metadata cadangan bila utama gagal: "google" | "deepl".
+    pub mt_provider_fallback: String,
+    /// DeepL API key. Endpoint default = Free API (api-free.deepl.com);
+    /// bila memakai paket berbayar, isi MT_DEEPL_API_URL dengan
+    /// https://api.deepl.com/v2/translate.
+    pub mt_deepl_api_key: Option<String>,
+    pub mt_deepl_api_url: String,
+    /// Google Cloud Translation (fallback). Dipakai lewat endpoint v2
+    /// dengan API key — v3 butuh OAuth2 service account (TODO, lihat
+    /// src/services/translation.rs).
+    pub mt_google_api_key: Option<String>,
+    /// Provider halaman: "translate_gemma" (self-hosted via Ollama,
+    /// utama) atau "gemini" (cadangan/pilot).
+    pub mt_page_provider: String,
+    pub mt_page_fallback: String,
+    /// Ollama (TranslateGemma 4B). Default http://127.0.0.1:11434.
+    pub mt_ollama_base_url: String,
+    pub mt_ollama_model: String,
+    /// Sidecar OCR untuk jalur TranslateGemma (kontrak JSON di
+    /// src/services/page_translator.rs). Kosong = OCR belum ada, jalur
+    /// TranslateGemma gagal dan fallback ke Gemini.
+    pub mt_ocr_api_url: Option<String>,
+    pub mt_ocr_api_key: Option<String>,
+    /// Gemini free tier (cadangan halaman). Model default gemini-2.5-flash.
+    pub mt_gemini_api_key: Option<String>,
+    pub mt_gemini_model: String,
+    /// Anggaran karakter MT per hari (semua provider). Default 2.000.000.
+    pub mt_daily_char_budget: u64,
+    /// Kuota halaman translate per hari: anonim (per IP hash) / login.
+    pub mt_translate_pages_per_day_anon: u32, // default 10
+    pub mt_translate_pages_per_day_user: u32, // default 30
+    /// TTL cache translate: metadata/halaman overlay (hari) + gambar
+    /// hasil translate mode image (hari).
+    pub mt_translation_cache_ttl_days: u64, // default 30
+    pub mt_translated_image_ttl_days: u64,  // default 7
 }
 
 fn env(key: &str) -> Option<String> {
@@ -76,6 +121,38 @@ impl Config {
                 .filter(|s| !s.is_empty())
                 .collect(),
             rate_limit_api_per_minute: env_parse("RATE_LIMIT_API_PER_MINUTE", 60),
+            mt_enabled: env_parse("MT_ENABLED", false),
+            mt_provider: env("MT_PROVIDER").unwrap_or_else(|| "deepl".to_string()),
+            mt_provider_fallback: env("MT_PROVIDER_FALLBACK")
+                .unwrap_or_else(|| "google".to_string()),
+            mt_deepl_api_key: env("MT_DEEPL_API_KEY"),
+            mt_deepl_api_url: env("MT_DEEPL_API_URL")
+                .unwrap_or_else(|| "https://api-free.deepl.com/v2/translate".to_string()),
+            mt_google_api_key: env("MT_GOOGLE_API_KEY"),
+            mt_page_provider: env("MT_PAGE_PROVIDER")
+                .unwrap_or_else(|| "translate_gemma".to_string()),
+            mt_page_fallback: env("MT_PAGE_FALLBACK")
+                .unwrap_or_else(|| "gemini".to_string()),
+            mt_ollama_base_url: env("MT_OLLAMA_BASE_URL")
+                .unwrap_or_else(|| "http://127.0.0.1:11434".to_string()),
+            mt_ollama_model: env("MT_OLLAMA_MODEL")
+                .unwrap_or_else(|| "translate-gemma:4b".to_string()),
+            mt_ocr_api_url: env("MT_OCR_API_URL"),
+            mt_ocr_api_key: env("MT_OCR_API_KEY"),
+            mt_gemini_api_key: env("MT_GEMINI_API_KEY"),
+            mt_gemini_model: env("MT_GEMINI_MODEL")
+                .unwrap_or_else(|| "gemini-2.5-flash".to_string()),
+            mt_daily_char_budget: env_parse("MT_DAILY_CHAR_BUDGET", 2_000_000u64),
+            mt_translate_pages_per_day_anon: env_parse(
+                "MT_TRANSLATE_PAGES_PER_DAY_ANON",
+                10u32,
+            ),
+            mt_translate_pages_per_day_user: env_parse(
+                "MT_TRANSLATE_PAGES_PER_DAY_USER",
+                30u32,
+            ),
+            mt_translation_cache_ttl_days: env_parse("MT_TRANSLATION_CACHE_TTL_DAYS", 30u64),
+            mt_translated_image_ttl_days: env_parse("MT_TRANSLATED_IMAGE_TTL_DAYS", 7u64),
         }
     }
 
@@ -106,6 +183,34 @@ impl Config {
             }
             if self.database_url.is_none() {
                 return Err("DATABASE_URL wajib di production".to_string());
+            }
+        }
+        // Translate: fail fast bila diaktifkan tanpa key provider utama.
+        // Cadangan yang key-nya kosong hanya dicatat (log di TranslationService),
+        // bukan error startup — fitur tetap jalan dengan provider utama saja.
+        if self.mt_enabled {
+            match self.mt_provider.as_str() {
+                "deepl" if self.mt_deepl_api_key.is_none() => {
+                    return Err(
+                        "MT_ENABLED=true dengan MT_PROVIDER=deepl tapi MT_DEEPL_API_KEY kosong — isi key di Vault/env atau set MT_ENABLED=false"
+                            .to_string(),
+                    );
+                }
+                "google" if self.mt_google_api_key.is_none() => {
+                    return Err(
+                        "MT_ENABLED=true dengan MT_PROVIDER=google tapi MT_GOOGLE_API_KEY kosong — isi key di Vault/env atau set MT_ENABLED=false"
+                            .to_string(),
+                    );
+                }
+                _ => {}
+            }
+            if self.mt_page_provider == "gemini" && self.mt_gemini_api_key.is_none()
+                && self.mt_page_fallback == "gemini"
+            {
+                return Err(
+                    "MT_PAGE_PROVIDER dan MT_PAGE_FALLBACK keduanya gemini tapi MT_GEMINI_API_KEY kosong"
+                        .to_string(),
+                );
             }
         }
         Ok(())

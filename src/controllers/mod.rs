@@ -6,3 +6,4 @@ pub mod bookmarks;
 pub mod catalog;
 pub mod history;
 pub mod pages;
+pub mod translation;

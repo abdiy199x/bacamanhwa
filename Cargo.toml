@@ -56,6 +56,9 @@ futures-util = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
+# --- Hash SHA-256 (kunci cache translate) + base64 (gambar ke Gemini) ---
+sha2 = "0.10"
+base64 = "0.22"
 uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 thiserror = "2"

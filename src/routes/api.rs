@@ -15,7 +15,7 @@
 use axum::{routing::{delete, get, post}, Json, Router};
 use serde::Serialize;
 
-use crate::controllers::{bookmarks, catalog, history, pages};
+use crate::controllers::{bookmarks, catalog, history, pages, translation};
 use crate::state::AppState;
 
 #[derive(Serialize)]
@@ -56,4 +56,13 @@ pub fn router() -> Router<AppState> {
         .route("/api/bookmarks/:manga_id", delete(bookmarks::delete_bookmark))
         .route("/api/history", get(history::list_history))
         .route("/api/history/progress", post(history::update_progress))
+        // -- Translate otomatis (MT) — lihat docs/API_CONTRACT.md §10 --
+        // Nonaktif bila MT_ENABLED=false (501). Semua endpoint di sini
+        // server-side; browser tidak pernah memegang kunci MT.
+        .route("/api/translate/metadata", post(translation::translate_metadata))
+        .route("/api/translate/page", post(translation::translate_page))
+        .route(
+            "/api/translate/page/status",
+            get(translation::page_translation_status),
+        )
 }

@@ -19,6 +19,7 @@ pub mod m2026_12_05_000005_create_reading_progress;
 pub mod m2026_12_05_000006_create_reading_history;
 pub mod m2026_12_05_000007_create_manga_metadata_cache;
 pub mod m2026_12_05_000008_create_chapter_metadata_cache;
+pub mod m2026_12_05_000009_create_translation_cache;
 
 /// Kontrak satu migrasi: SQL naik (`up`) dan SQL turun (`down`).
 ///
@@ -49,4 +50,5 @@ pub const MIGRATIONS: &[&dyn Migration] = &[
     &m2026_12_05_000006_create_reading_history::CreateReadingHistory,
     &m2026_12_05_000007_create_manga_metadata_cache::CreateMangaMetadataCache,
     &m2026_12_05_000008_create_chapter_metadata_cache::CreateChapterMetadataCache,
+    &m2026_12_05_000009_create_translation_cache::CreateTranslationCache,
 ];
